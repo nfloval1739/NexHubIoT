@@ -1,0 +1,22 @@
+{
+  "name": "NexHubIoT",
+  "version": "1.0.0",
+  "description": "Connect ESP32, ESP8266, Arduino UNO R4 WiFi, and Raspberry Pi Pico W directly to NexHub IoT hub blocks over HTTPS.",
+  "keywords": ["iot", "nexhub", "esp32", "esp8266", "pico-w", "uno-r4", "telemetry", "remote-control"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nfloval/NexHubIoT.git"
+  },
+  "authors": [
+    {
+      "name": "NexHub / GoValid",
+      "url": "https://nexhub.earth"
+    }
+  ],
+  "license": "MIT",
+  "frameworks": ["arduino"],
+  "platforms": ["espressif32", "espressif8266", "renesas-ra", "raspberrypi"],
+  "dependencies": {
+    "bblanchon/ArduinoJson": "^7.0.0"
+  }
+}
