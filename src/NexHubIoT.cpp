@@ -1,4 +1,14 @@
 #include "NexHubIoT.h"
+#include "NexHubIoTCerts.h"
+
+#if defined(ESP8266) && !defined(NEXHUB_IOT_FULL_CA_BUNDLE)
+  #define NEXHUB_IOT_ROOT_CA NEXHUB_IOT_ROOT_CA_LIGHT
+#else
+  #define NEXHUB_IOT_ROOT_CA NEXHUB_IOT_ROOT_CA_FULL
+#endif
+
+// Any date after 2023-11-14 means the clock was set (boards boot in 1970 or 2021).
+static const time_t NEXHUB_IOT_MIN_VALID_TIME = 1700000000;
 
 NexHubIoT::NexHubIoT(const char* deviceToken, const char* endpoint)
     : _token(deviceToken ? deviceToken : ""),
@@ -34,10 +44,64 @@ void NexHubIoT::setSyncInterval(uint32_t intervalMs) {
 
 void NexHubIoT::setCACert(const char* rootCAPem) {
   _caCert = rootCAPem;
+#if defined(ESP8266) || defined(ARDUINO_ARCH_RP2040)
+  delete _trustAnchors;  // re-parsed with the new roots on the next sync
+  _trustAnchors = nullptr;
+#endif
 }
 
 void NexHubIoT::setInsecureTLS(bool insecure) {
   _insecureTls = insecure;
+  _insecureWarned = false;
+}
+
+void NexHubIoT::setTimeServers(const char* primary, const char* secondary) {
+  if (primary && primary[0]) _ntpPrimary = primary;
+  _ntpSecondary = (secondary && secondary[0]) ? secondary : nullptr;
+  _timeRequested = false;
+}
+
+void NexHubIoT::setRestoreDesiredState(bool enabled) {
+  _restoreDesired = enabled;
+}
+
+const char* NexHubIoT::defaultRootCA() {
+  return NEXHUB_IOT_ROOT_CA;
+}
+
+bool NexHubIoT::timeIsSet() const {
+  return time(nullptr) > NEXHUB_IOT_MIN_VALID_TIME;
+}
+
+// Certificates are only valid between two dates, so TLS needs the real time.
+// Starts NTP once, then waits up to 10 s; later syncs retry if it is still unset.
+bool NexHubIoT::_ensureTime() {
+  if (timeIsSet()) return true;
+#if defined(ARDUINO_UNOR4_WIFI)
+  return true;  // the Wi-Fi module keeps its own clock and certificate store
+#else
+  if (!_timeRequested) {
+    _timeRequested = true;
+    _log(String("Setting the clock from ") + _ntpPrimary);
+  #if defined(ARDUINO_ARCH_RP2040)
+    NTP.begin(_ntpPrimary, _ntpSecondary ? _ntpSecondary : _ntpPrimary);
+  #else
+    configTime(0, 0, _ntpPrimary, _ntpSecondary);
+  #endif
+  }
+  uint32_t start = millis();
+  while (!timeIsSet() && (millis() - start) < 10000) {
+    delay(100);
+  }
+  if (!timeIsSet()) {
+    _lastError = "Waiting for network time (NTP). Certificates cannot be checked without the date.";
+    _log(_lastError);
+    _timeRequested = false;  // ask again next time
+    return false;
+  }
+  _log("Clock set");
+  return true;
+#endif
 }
 
 void NexHubIoT::setDebug(bool enabled) {
@@ -235,7 +299,18 @@ void NexHubIoT::loop() {
 }
 
 bool NexHubIoT::syncNow() {
-  if (!isConnected() || _token.length() == 0) return false;
+  if (_token.length() == 0) {
+    _lastError = "No device token";
+    return false;
+  }
+  if (!isConnected()) {
+    _lastError = "Wi-Fi not connected";
+    return false;
+  }
+  if (!_insecureTls && !_ensureTime()) {
+    _consecutiveFailures++;
+    return false;
+  }
 
   JsonDocument reqDoc;
   reqDoc["fw"] = _fwVersion;
@@ -271,6 +346,7 @@ bool NexHubIoT::syncNow() {
 
   _consecutiveFailures = 0;
   _ackCount = 0;
+  _lastError = "";
 
   JsonDocument resDoc;
   DeserializationError err = deserializeJson(resDoc, response);
@@ -295,22 +371,69 @@ bool NexHubIoT::syncNow() {
       _dispatchCommand(id, ch, cmd["value"]);
     }
   }
+
+  if (_restoreDesired && !_desiredRestored) {
+    _desiredRestored = true;  // once per start-up, so local changes are never overridden
+    _applyDesiredState(data["desired"]);
+  }
   return true;
 }
 
+// Apply the last switch / slider / text values set from NexHub, once after
+// start-up. Values the board already reports (or that a command just set) are
+// left alone.
+void NexHubIoT::_applyDesiredState(JsonObjectConst desired) {
+  if (desired.isNull()) return;
+  for (uint8_t i = 0; i < _handlerCount; i++) {
+    HandlerSlot& h = _handlers[i];
+    if (h.kind == HandlerKind::TRIGGER) continue;
+    JsonVariantConst val = desired[h.key];
+    if (val.isNull()) continue;
+
+    StateSlot* current = nullptr;
+    for (uint8_t j = 0; j < _stateCount; j++) {
+      if (_state[j].key == h.key) { current = &_state[j]; break; }
+    }
+    if (h.kind == HandlerKind::TOGGLE && h.toggleCb) {
+      bool on = val.as<bool>();
+      if (current && current->kind == ValueKind::BOOL && current->boolVal == on) continue;
+      _log("Restoring " + h.key);
+      h.toggleCb(on);
+      set(h.key.c_str(), on);
+    } else if (h.kind == HandlerKind::SLIDER && h.sliderCb) {
+      float num = val.as<float>();
+      if (current && current->kind == ValueKind::NUMBER && fabs(current->numVal - num) < 1e-6) continue;
+      _log("Restoring " + h.key);
+      h.sliderCb(num);
+      set(h.key.c_str(), num);
+    } else if (h.kind == HandlerKind::TEXT && h.textCb) {
+      String txt = val.as<String>();
+      if (current && current->kind == ValueKind::TEXT && current->strVal == txt) continue;
+      _log("Restoring " + h.key);
+      h.textCb(txt);
+      set(h.key.c_str(), txt);
+    }
+  }
+}
+
 bool NexHubIoT::_postJson(const String& body, String& responseOut) {
-#if defined(ESP32) || defined(ARDUINO_ARCH_RP2040)
+  if (_insecureTls && !_insecureWarned) {
+    _insecureWarned = true;
+    Serial.println("[NexHubIoT] WARNING: certificate check is OFF (setInsecureTLS). Use only for local testing.");
+  }
+
+#if defined(ESP32)
   WiFiClientSecure client;
-  if (_caCert) {
-    client.setCACert(_caCert);
-  } else if (_insecureTls) {
+  if (_insecureTls) {
     client.setInsecure();
   } else {
-    // Tip: call hub.setCACert(ROOT_CA_PEM) in production for strict CA pinning.
-    client.setInsecure();
+    client.setCACert(_caCert ? _caCert : NEXHUB_IOT_ROOT_CA);
   }
   HTTPClient http;
-  if (!http.begin(client, _endpoint)) return false;
+  if (!http.begin(client, _endpoint)) {
+    _lastError = "Bad endpoint URL";
+    return false;
+  }
   http.setTimeout(10000);
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", "Bearer " + _token);
@@ -320,20 +443,30 @@ bool NexHubIoT::_postJson(const String& body, String& responseOut) {
     http.end();
     return true;
   }
-  _log("HTTP error: " + String(_lastHttpStatus));
+  if (_lastHttpStatus < 0) {
+    char buf[96] = {0};
+    int code = client.lastError(buf, sizeof(buf));
+    _lastError = code ? String("TLS failed (certificate or network): ") + buf : String("Connection failed: ") + http.errorToString(_lastHttpStatus);
+  } else {
+    _lastError = "HTTP " + String(_lastHttpStatus);
+  }
+  _log(_lastError);
   http.end();
   return false;
 
-#elif defined(ESP8266)
+#elif defined(ESP8266) || defined(ARDUINO_ARCH_RP2040)
   BearSSL::WiFiClientSecure client;
-  BearSSL::X509List cert(_caCert ? _caCert : "");
-  if (_caCert) {
-    client.setTrustAnchors(&cert);
-  } else {
+  if (_insecureTls) {
     client.setInsecure();
+  } else {
+    if (!_trustAnchors) _trustAnchors = new BearSSL::X509List(_caCert ? _caCert : NEXHUB_IOT_ROOT_CA);
+    client.setTrustAnchors(_trustAnchors);
   }
   HTTPClient http;
-  if (!http.begin(client, _endpoint)) return false;
+  if (!http.begin(client, _endpoint)) {
+    _lastError = "Bad endpoint URL";
+    return false;
+  }
   http.setTimeout(10000);
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", "Bearer " + _token);
@@ -343,12 +476,20 @@ bool NexHubIoT::_postJson(const String& body, String& responseOut) {
     http.end();
     return true;
   }
-  _log("HTTP error: " + String(_lastHttpStatus));
+  if (_lastHttpStatus < 0) {
+    char buf[96] = {0};
+    int code = client.getLastSSLError(buf, sizeof(buf));
+    _lastError = code ? String("TLS failed (certificate or network): ") + buf : String("Connection failed: ") + http.errorToString(_lastHttpStatus);
+  } else {
+    _lastError = "HTTP " + String(_lastHttpStatus);
+  }
+  _log(_lastError);
   http.end();
   return false;
 
 #elif defined(ARDUINO_UNOR4_WIFI)
-  // Minimal HTTPS POST over WiFiSSLClient (UNO R4 WiFi includes built-in root CA bundle).
+  // The UNO R4 WiFi's Wi-Fi module checks certificates against its own built-in
+  // root store; setCACert() narrows it to your roots.
   String url = _endpoint;
   if (url.startsWith("https://")) url.remove(0, 8);
   int slashIdx = url.indexOf('/');
@@ -356,11 +497,15 @@ bool NexHubIoT::_postJson(const String& body, String& responseOut) {
   String path = slashIdx >= 0 ? url.substring(slashIdx) : "/";
 
   WiFiSSLClient client;
+  if (_caCert && !_insecureTls) client.setCACert(_caCert);
   if (!client.connect(host.c_str(), 443)) {
     _lastHttpStatus = -1;
+    _lastError = "TLS connection failed (certificate or network)";
+    _log(_lastError);
     return false;
   }
-  client.print("POST " + path + " HTTP/1.1\r\n");
+  // HTTP/1.0 so the reply is never chunked (this parser reads a plain body).
+  client.print("POST " + path + " HTTP/1.0\r\n");
   client.print("Host: " + host + "\r\n");
   client.print("Authorization: Bearer " + _token + "\r\n");
   client.print("Content-Type: application/json\r\n");
@@ -381,9 +526,17 @@ bool NexHubIoT::_postJson(const String& body, String& responseOut) {
     if (line == "\r" || line.length() == 0) break;
   }
   responseOut = "";
-  while (client.available()) responseOut += (char)client.read();
+  while (client.connected() || client.available()) {
+    while (client.available()) responseOut += (char)client.read();
+    if ((millis() - start) > 15000) break;
+  }
   client.stop();
-  return (_lastHttpStatus >= 200 && _lastHttpStatus < 300);
+  bool ok = (_lastHttpStatus >= 200 && _lastHttpStatus < 300);
+  if (!ok) {
+    _lastError = "HTTP " + String(_lastHttpStatus);
+    _log(_lastError);
+  }
+  return ok;
 #endif
 }
 

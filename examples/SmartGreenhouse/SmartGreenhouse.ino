@@ -21,7 +21,8 @@ void setup() {
 
   hub.onToggle("pump", [](bool on) {
     digitalWrite(RELAY_PIN, on ? HIGH : LOW);
-    Serial.printf("Water pump -> %s\n", on ? "ON" : "OFF");
+    Serial.print("Water pump -> ");
+    Serial.println(on ? "ON" : "OFF");
   });
 
   hub.onTrigger("mist", []() {

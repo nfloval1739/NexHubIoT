@@ -4,6 +4,9 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <functional>
+#include <time.h>
+
+#define NEXHUB_IOT_VERSION "1.1.0"
 
 #if defined(ESP32)
   #include <WiFi.h>
@@ -55,9 +58,23 @@ public:
   // Configuration
   void setFirmwareVersion(const char* version);
   void setSyncInterval(uint32_t intervalMs);
+  void setDebug(bool enabled);
+
+  // TLS. By default every connection is checked against the bundled root
+  // certificates (Google Trust Services, Let's Encrypt, SSL.com), so a board
+  // only talks to the real NexHub server.
+  //   setCACert(pem)       trust these PEM roots instead (e.g. your own server).
+  //   setInsecureTLS(true) switch the check off. Only for local testing: anyone
+  //                        on the network path could then read the device token.
   void setCACert(const char* rootCAPem);
   void setInsecureTLS(bool insecure);
-  void setDebug(bool enabled);
+  // Certificate checks need the real date. The library syncs it over NTP before
+  // the first connection; change the servers here if NTP is blocked.
+  void setTimeServers(const char* primary, const char* secondary = nullptr);
+  // After start-up, apply the switch/slider/text values last set from NexHub
+  // once (so a pump comes back on after a power cut). Default: on.
+  void setRestoreDesiredState(bool enabled);
+  static const char* defaultRootCA();
 
   // Sensor setters (buffered and flushed on the next sync)
   void set(const char* key, float value);
@@ -88,6 +105,9 @@ public:
   // Diagnostics
   bool isConnected() const;
   int lastHttpStatus() const { return _lastHttpStatus; }
+  // Human-readable reason for the last failed sync ("" after a successful one).
+  const String& lastError() const { return _lastError; }
+  bool timeIsSet() const;
   uint32_t effectiveSyncIntervalMs() const { return _syncIntervalMs; }
 
 private:
@@ -126,6 +146,16 @@ private:
   const char* _caCert = nullptr;
   bool _insecureTls = false;
   bool _debug = false;
+  bool _restoreDesired = true;
+  bool _desiredRestored = false;
+  bool _timeRequested = false;
+  bool _insecureWarned = false;
+  const char* _ntpPrimary = "pool.ntp.org";
+  const char* _ntpSecondary = "time.google.com";
+  String _lastError;
+#if defined(ESP8266) || defined(ARDUINO_ARCH_RP2040)
+  BearSSL::X509List* _trustAnchors = nullptr;  // parsed once, kept for every sync
+#endif
 
   uint32_t _syncIntervalMs = 5000;
   uint32_t _lastSyncMs = 0;
@@ -145,6 +175,8 @@ private:
   StateSlot* _findOrCreateState(const char* key);
   void _queueAck(const String& id, bool ok, const String& error = "");
   void _dispatchCommand(const String& id, const String& channel, JsonVariantConst val);
+  void _applyDesiredState(JsonObjectConst desired);
+  bool _ensureTime();
   bool _postJson(const String& body, String& responseOut);
   void _log(const String& msg) const;
 };
