@@ -23,7 +23,7 @@ try:
 except ImportError:
     import usocket as socket  # type: ignore
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 DEFAULT_ENDPOINT = "https://my.govalid.org/api/v1/iot/sync/"
 
@@ -257,8 +257,8 @@ def _tls_context(ca_pem, insecure):
     return ctx
 
 
-def https_post(url, body, headers, ca_pem=ROOT_CA_PEM, insecure=False, timeout=10):
-    """POST over HTTPS with a verified certificate. Returns (status, body_bytes)."""
+def https_request(method, url, body=None, headers=None, ca_pem=ROOT_CA_PEM, insecure=False, timeout=10):
+    """Send GET/POST over HTTPS with a verified certificate. Returns (status, body_bytes)."""
     host, port, path = _split_url(url)
     ctx = _tls_context(ca_pem, insecure)
     addr = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)[0][-1]
@@ -271,9 +271,14 @@ def https_post(url, body, headers, ca_pem=ROOT_CA_PEM, insecure=False, timeout=1
         raw.close()
         raise
     try:
-        data = body.encode("utf-8") if isinstance(body, str) else body
-        lines = ["POST %s HTTP/1.0" % path, "Host: %s" % host, "Content-Length: %d" % len(data), "Connection: close"]
-        for k, v in headers.items():
+        is_get = method.upper() == "GET"
+        data = b""
+        if not is_get and body is not None:
+            data = body.encode("utf-8") if isinstance(body, str) else body
+        lines = ["%s %s HTTP/1.0" % (method.upper(), path), "Host: %s" % host, "Connection: close"]
+        if not is_get:
+            lines.append("Content-Length: %d" % len(data))
+        for k, v in (headers or {}).items():
             lines.append("%s: %s" % (k, v))
         request = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + data
         if hasattr(sock, "sendall"):
@@ -294,6 +299,11 @@ def https_post(url, body, headers, ca_pem=ROOT_CA_PEM, insecure=False, timeout=1
     parts = status_line.split(b" ")
     status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else -1
     return status, payload
+
+
+def https_post(url, body, headers, ca_pem=ROOT_CA_PEM, insecure=False, timeout=10):
+    """POST over HTTPS with a verified certificate. Returns (status, body_bytes)."""
+    return https_request("POST", url, body=body, headers=headers, ca_pem=ca_pem, insecure=insecure, timeout=timeout)
 
 
 class NexHubIoT:
@@ -318,6 +328,11 @@ class NexHubIoT:
         self.desired = {}
         self.last_error = ""
         self.last_status = 0
+        self.last_latency_ms = 0
+        self._wifi_ssid = ""
+        self._wifi_pass = ""
+        self._wifi_down_since = 0
+        self._last_wifi_attempt = 0
         self._handlers = {}
         self._pending_acks = []
         self._desired_restored = False
@@ -326,6 +341,8 @@ class NexHubIoT:
 
     def connect_wifi(self, ssid, password, timeout_s=15):
         """Connect to Wi-Fi on MicroPython boards (no-op on CPython)."""
+        self._wifi_ssid = ssid or ""
+        self._wifi_pass = password or ""
         try:
             import network
         except ImportError:
@@ -333,11 +350,72 @@ class NexHubIoT:
         wlan = network.WLAN(network.STA_IF)
         wlan.active(True)
         if not wlan.isconnected():
-            wlan.connect(ssid, password)
+            wlan.connect(self._wifi_ssid, self._wifi_pass)
             deadline = time.time() + timeout_s
             while not wlan.isconnected() and time.time() < deadline:
                 time.sleep(0.25)
-        return wlan.isconnected()
+        if wlan.isconnected():
+            self._wifi_down_since = 0
+            return True
+        self._wifi_down_since = time.time()
+        return False
+
+    def ensure_wifi(self, reconnect_interval_s=15):
+        """Non-blocking Wi-Fi check and auto-reconnect for MicroPython loops (True on CPython)."""
+        try:
+            import network
+        except ImportError:
+            return True
+        wlan = network.WLAN(network.STA_IF)
+        wlan.active(True)
+        if wlan.isconnected():
+            self._wifi_down_since = 0
+            return True
+        now = time.time()
+        if not self._wifi_down_since:
+            self._wifi_down_since = now
+        if self._wifi_ssid and (now - self._wifi_down_since) >= reconnect_interval_s and (now - self._last_wifi_attempt) >= reconnect_interval_s:
+            self._last_wifi_attempt = now
+            try:
+                wlan.disconnect()
+            except Exception:
+                pass
+            wlan.connect(self._wifi_ssid, self._wifi_pass)
+        return False
+
+    def _ping_url(self):
+        if self.endpoint.endswith("/sync/"):
+            return self.endpoint[:-6] + "/ping/"
+        if self.endpoint.endswith("/sync"):
+            return self.endpoint[:-5] + "/ping"
+        return "https://my.govalid.org/api/v1/iot/ping/"
+
+    def ping(self):
+        """Verify TLS connection and token against /api/v1/iot/ping/ without changing sensor state."""
+        if not self.insecure and not self.ensure_time():
+            self.last_error = "Waiting for network time (NTP); certificates cannot be checked without the date."
+            return False
+        headers = {"Authorization": "Bearer " + self.token}
+        url = self._ping_url()
+        if self.firmware_version:
+            url += ("&" if "?" in url else "?") + "fw=" + self.firmware_version
+        t0 = time.monotonic() if hasattr(time, "monotonic") else time.time()
+        try:
+            status, _body = https_request("GET", url, None, headers, ca_pem=self.ca_pem, insecure=self.insecure)
+        except NexHubError as exc:
+            self.last_error = str(exc)
+            return False
+        except Exception as exc:
+            self.last_error = "TLS or network error (certificate check failed?): %s" % exc
+            return False
+        elapsed = (time.monotonic() if hasattr(time, "monotonic") else time.time()) - t0
+        self.last_latency_ms = max(0, int(round(elapsed * 1000)))
+        self.last_status = status
+        if not (200 <= status < 300):
+            self.last_error = "HTTP %d" % status
+            return False
+        self.last_error = ""
+        return True
 
     def ensure_time(self):
         """Set the clock over NTP if it is not set (needed to check certificates)."""

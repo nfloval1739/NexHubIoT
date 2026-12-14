@@ -6,7 +6,7 @@
 #include <functional>
 #include <time.h>
 
-#define NEXHUB_IOT_VERSION "1.1.0"
+#define NEXHUB_IOT_VERSION "1.2.0"
 
 #if defined(ESP32)
   #include <WiFi.h>
@@ -45,15 +45,20 @@
 
 class NexHubIoT {
 public:
-  using ToggleHandler  = std::function<void(bool)>;
-  using TriggerHandler = std::function<void()>;
-  using SliderHandler  = std::function<void(float)>;
-  using TextHandler    = std::function<void(const String&)>;
+  using ToggleHandler     = std::function<void(bool)>;
+  using TriggerHandler    = std::function<void()>;
+  using SliderHandler     = std::function<void(float)>;
+  using TextHandler       = std::function<void(const String&)>;
+  using WiFiChangeHandler = std::function<void(bool)>;
 
   explicit NexHubIoT(const char* deviceToken, const char* endpoint = NEXHUB_IOT_DEFAULT_ENDPOINT);
 
-  // Wi-Fi helper (non-blocking reconnect is handled inside loop()).
+  // Wi-Fi helper (non-blocking auto-reconnect & heartbeat LED run inside loop()).
   bool connectWiFi(const char* ssid, const char* password, uint32_t timeoutMs = 15000);
+  void setWiFiReconnectInterval(uint32_t intervalMs);
+  void onWiFiChange(WiFiChangeHandler handler);
+  // Optional non-blocking heartbeat LED: double-blinks when Wi-Fi is connected, OFF when disconnected (-1 disables).
+  void setStatusLed(int8_t pin, bool activeHigh = true);
 
   // Configuration
   void setFirmwareVersion(const char* version);
@@ -102,8 +107,12 @@ public:
   // Trigger an immediate HTTPS sync round-trip
   bool syncNow();
 
+  // Lightweight verified TLS connection check (GET /api/v1/iot/ping/, no state mutation)
+  bool ping(uint32_t* latencyMs = nullptr);
+
   // Diagnostics
   bool isConnected() const;
+  int32_t wifiRSSI() const;
   int lastHttpStatus() const { return _lastHttpStatus; }
   // Human-readable reason for the last failed sync ("" after a successful one).
   const String& lastError() const { return _lastError; }
@@ -160,6 +169,13 @@ private:
   uint32_t _syncIntervalMs = 5000;
   uint32_t _lastSyncMs = 0;
   uint32_t _lastWifiAttemptMs = 0;
+  uint32_t _wifiDisconnectedSinceMs = 0;
+  uint32_t _wifiReconnectIntervalMs = 15000;
+  bool     _wifiStateKnown = false;
+  bool     _wasWifiConnected = false;
+  WiFiChangeHandler _wifiChangeCb;
+  int8_t   _statusLedPin = -1;
+  bool     _statusLedActiveHigh = true;
   uint8_t  _consecutiveFailures = 0;
   int      _lastHttpStatus = 0;
 
@@ -177,6 +193,9 @@ private:
   void _dispatchCommand(const String& id, const String& channel, JsonVariantConst val);
   void _applyDesiredState(JsonObjectConst desired);
   bool _ensureTime();
+  String _pingUrl() const;
+  void _updateStatusLed(uint32_t now, bool connected);
+  bool _httpRequest(const char* method, const String& url, const String& body, String& responseOut);
   bool _postJson(const String& body, String& responseOut);
   void _log(const String& msg) const;
 };

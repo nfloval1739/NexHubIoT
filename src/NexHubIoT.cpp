@@ -20,18 +20,54 @@ bool NexHubIoT::connectWiFi(const char* ssid, const char* password, uint32_t tim
   if (_wifiSsid.length() == 0) return false;
 
   _log("Connecting to Wi-Fi: " + _wifiSsid);
-#if defined(ESP32) || defined(ESP8266)
+#if defined(ESP32)
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+#elif defined(ESP8266)
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
 #endif
   WiFi.begin(_wifiSsid.c_str(), _wifiPass.c_str());
 
   uint32_t start = millis();
   while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeoutMs) {
+    _updateStatusLed(millis(), false);
     delay(200);
   }
   bool ok = (WiFi.status() == WL_CONNECTED);
-  _log(ok ? "Wi-Fi connected" : "Wi-Fi connection timed out");
+  _wifiStateKnown = true;
+  _wasWifiConnected = ok;
+  _wifiDisconnectedSinceMs = ok ? 0 : millis();
+  _updateStatusLed(millis(), ok);
+  if (ok) {
+    IPAddress ip = WiFi.localIP();
+    _log(
+      "Wi-Fi connected, IP: " + String(ip[0]) + "." + String(ip[1]) + "." +
+      String(ip[2]) + "." + String(ip[3]) + ", RSSI: " + String(wifiRSSI()) + " dBm"
+    );
+  } else {
+    _log("Wi-Fi connection timed out");
+  }
+  if (_wifiChangeCb) _wifiChangeCb(ok);
   return ok;
+}
+
+void NexHubIoT::setWiFiReconnectInterval(uint32_t intervalMs) {
+  _wifiReconnectIntervalMs = intervalMs < 5000 ? 5000 : intervalMs;
+}
+
+void NexHubIoT::onWiFiChange(WiFiChangeHandler handler) {
+  _wifiChangeCb = handler;
+}
+
+void NexHubIoT::setStatusLed(int8_t pin, bool activeHigh) {
+  _statusLedPin = pin;
+  _statusLedActiveHigh = activeHigh;
+  if (_statusLedPin >= 0) {
+    pinMode(_statusLedPin, OUTPUT);
+    digitalWrite(_statusLedPin, _statusLedActiveHigh ? LOW : HIGH);
+  }
 }
 
 void NexHubIoT::setFirmwareVersion(const char* version) {
@@ -110,6 +146,17 @@ void NexHubIoT::setDebug(bool enabled) {
 
 bool NexHubIoT::isConnected() const {
   return WiFi.status() == WL_CONNECTED;
+}
+
+int32_t NexHubIoT::wifiRSSI() const {
+  return isConnected() ? static_cast<int32_t>(WiFi.RSSI()) : 0;
+}
+
+void NexHubIoT::_updateStatusLed(uint32_t now, bool connected) {
+  if (_statusLedPin < 0) return;
+  uint32_t phase = now % 1200;
+  bool pulse = connected && (phase < 100 || (phase >= 200 && phase < 300));
+  digitalWrite(_statusLedPin, (pulse == _statusLedActiveHigh) ? HIGH : LOW);
 }
 
 NexHubIoT::StateSlot* NexHubIoT::_findOrCreateState(const char* key) {
@@ -273,12 +320,41 @@ void NexHubIoT::_dispatchCommand(const String& id, const String& channel, JsonVa
 
 void NexHubIoT::loop() {
   uint32_t now = millis();
+  bool connected = isConnected();
+  _updateStatusLed(now, connected);
 
-  // Auto-reconnect Wi-Fi if dropped.
-  if (WiFi.status() != WL_CONNECTED) {
-    if (_wifiSsid.length() > 0 && (now - _lastWifiAttemptMs) >= 10000) {
+  if (!_wifiStateKnown || connected != _wasWifiConnected) {
+    _wifiStateKnown = true;
+    _wasWifiConnected = connected;
+    if (connected) {
+      _wifiDisconnectedSinceMs = 0;
+      _consecutiveFailures = 0;
+      IPAddress ip = WiFi.localIP();
+      _log(
+        "Wi-Fi connected, IP: " + String(ip[0]) + "." + String(ip[1]) + "." +
+        String(ip[2]) + "." + String(ip[3]) + ", RSSI: " + String(wifiRSSI()) + " dBm"
+      );
+    } else {
+      _wifiDisconnectedSinceMs = now;
+      _log("Wi-Fi disconnected");
+    }
+    if (_wifiChangeCb) _wifiChangeCb(connected);
+  }
+
+  // Non-blocking auto-reconnect when Wi-Fi drops.
+  if (!connected) {
+    if (
+      _wifiSsid.length() > 0 &&
+      (now - _wifiDisconnectedSinceMs) >= _wifiReconnectIntervalMs &&
+      (_lastWifiAttemptMs == 0 || (now - _lastWifiAttemptMs) >= _wifiReconnectIntervalMs)
+    ) {
       _lastWifiAttemptMs = now;
       _log("Reconnecting Wi-Fi...");
+    #if defined(ESP32)
+      WiFi.disconnect(false);
+    #else
+      WiFi.disconnect();
+    #endif
       WiFi.begin(_wifiSsid.c_str(), _wifiPass.c_str());
     }
     return;
@@ -296,6 +372,46 @@ void NexHubIoT::loop() {
     _lastSyncMs = now;
     syncNow();
   }
+}
+
+String NexHubIoT::_pingUrl() const {
+  if (_endpoint.endsWith("/sync/")) {
+    return _endpoint.substring(0, _endpoint.length() - 6) + "/ping/";
+  }
+  if (_endpoint.endsWith("/sync")) {
+    return _endpoint.substring(0, _endpoint.length() - 5) + "/ping";
+  }
+  return String("https://my.govalid.org/api/v1/iot/ping/");
+}
+
+bool NexHubIoT::ping(uint32_t* latencyMs) {
+  if (_token.length() == 0) {
+    _lastError = "No device token";
+    return false;
+  }
+  if (!isConnected()) {
+    _lastError = "Wi-Fi not connected";
+    return false;
+  }
+  if (!_insecureTls && !_ensureTime()) {
+    return false;
+  }
+  String url = _pingUrl();
+  if (_fwVersion.length() > 0) {
+    url += (url.indexOf('?') >= 0 ? "&fw=" : "?fw=") + _fwVersion;
+  }
+  uint32_t t0 = millis();
+  String response;
+  bool ok = _httpRequest("GET", url, "", response);
+  uint32_t elapsed = millis() - t0;
+  if (latencyMs) *latencyMs = elapsed;
+  if (ok) {
+    _consecutiveFailures = 0;
+    _lastError = "";
+    _log("Ping OK (" + String(elapsed) + " ms)");
+    return true;
+  }
+  return false;
 }
 
 bool NexHubIoT::syncNow() {
@@ -417,10 +533,15 @@ void NexHubIoT::_applyDesiredState(JsonObjectConst desired) {
 }
 
 bool NexHubIoT::_postJson(const String& body, String& responseOut) {
+  return _httpRequest("POST", _endpoint, body, responseOut);
+}
+
+bool NexHubIoT::_httpRequest(const char* method, const String& urlIn, const String& body, String& responseOut) {
   if (_insecureTls && !_insecureWarned) {
     _insecureWarned = true;
     Serial.println("[NexHubIoT] WARNING: certificate check is OFF (setInsecureTLS). Use only for local testing.");
   }
+  bool isGet = (method && strcmp(method, "GET") == 0);
 
 #if defined(ESP32)
   WiFiClientSecure client;
@@ -430,14 +551,16 @@ bool NexHubIoT::_postJson(const String& body, String& responseOut) {
     client.setCACert(_caCert ? _caCert : NEXHUB_IOT_ROOT_CA);
   }
   HTTPClient http;
-  if (!http.begin(client, _endpoint)) {
+  if (!http.begin(client, urlIn)) {
     _lastError = "Bad endpoint URL";
     return false;
   }
   http.setTimeout(10000);
-  http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", "Bearer " + _token);
-  _lastHttpStatus = http.POST(body);
+  if (!isGet) {
+    http.addHeader("Content-Type", "application/json");
+  }
+  _lastHttpStatus = isGet ? http.GET() : http.POST(body);
   if (_lastHttpStatus >= 200 && _lastHttpStatus < 300) {
     responseOut = http.getString();
     http.end();
@@ -463,14 +586,16 @@ bool NexHubIoT::_postJson(const String& body, String& responseOut) {
     client.setTrustAnchors(_trustAnchors);
   }
   HTTPClient http;
-  if (!http.begin(client, _endpoint)) {
+  if (!http.begin(client, urlIn)) {
     _lastError = "Bad endpoint URL";
     return false;
   }
   http.setTimeout(10000);
-  http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", "Bearer " + _token);
-  _lastHttpStatus = http.POST(body);
+  if (!isGet) {
+    http.addHeader("Content-Type", "application/json");
+  }
+  _lastHttpStatus = isGet ? http.GET() : http.POST(body);
   if (_lastHttpStatus >= 200 && _lastHttpStatus < 300) {
     responseOut = http.getString();
     http.end();
@@ -490,7 +615,7 @@ bool NexHubIoT::_postJson(const String& body, String& responseOut) {
 #elif defined(ARDUINO_UNOR4_WIFI)
   // The UNO R4 WiFi's Wi-Fi module checks certificates against its own built-in
   // root store; setCACert() narrows it to your roots.
-  String url = _endpoint;
+  String url = urlIn;
   if (url.startsWith("https://")) url.remove(0, 8);
   int slashIdx = url.indexOf('/');
   String host = slashIdx >= 0 ? url.substring(0, slashIdx) : url;
@@ -505,13 +630,17 @@ bool NexHubIoT::_postJson(const String& body, String& responseOut) {
     return false;
   }
   // HTTP/1.0 so the reply is never chunked (this parser reads a plain body).
-  client.print("POST " + path + " HTTP/1.0\r\n");
+  client.print(String(isGet ? "GET " : "POST ") + path + " HTTP/1.0\r\n");
   client.print("Host: " + host + "\r\n");
   client.print("Authorization: Bearer " + _token + "\r\n");
-  client.print("Content-Type: application/json\r\n");
-  client.print("Content-Length: " + String(body.length()) + "\r\n");
+  if (!isGet) {
+    client.print("Content-Type: application/json\r\n");
+    client.print("Content-Length: " + String(body.length()) + "\r\n");
+  }
   client.print("Connection: close\r\n\r\n");
-  client.print(body);
+  if (!isGet) {
+    client.print(body);
+  }
 
   uint32_t start = millis();
   while (!client.available() && (millis() - start) < 10000) delay(10);

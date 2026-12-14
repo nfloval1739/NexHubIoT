@@ -27,7 +27,7 @@ Classic 8-bit boards without Wi-Fi/TLS (such as the Arduino UNO R3) are not supp
 ```ini
 lib_deps =
   bblanchon/ArduinoJson@^7.0.0
-  nexhub/NexHubIoT@^1.1.0
+  nexhub/NexHubIoT@^1.2.0
 ```
 Raspberry Pi Pico W needs the Earle Philhower core:
 ```ini
@@ -63,7 +63,16 @@ void loop() {
 }
 ```
 
-Start with **examples/ConnectionCheck**: it prints whether the board reached NexHub over a verified connection and, if not, why.
+Start with **examples/ConnectionCheck**: it runs `hub.ping(&ms)` to verify Wi-Fi, NTP clock, TLS certificate verification, and device token, and prints the round-trip latency or exact failure reason.
+
+## Wi-Fi Auto-Reconnect & Status Helpers
+
+Call `hub.loop()` on every pass of Arduino `loop()`:
+
+* **Automatic Wi-Fi recovery:** enables `WiFi.setAutoReconnect(true)` (ESP32/ESP8266) and retries `WiFi.disconnect()` + `WiFi.begin()` every 15 s (customisable via `hub.setWiFiReconnectInterval(ms)`).
+* **Wi-Fi state callback & RSSI:** `hub.onWiFiChange([](bool up) { ... })` and `hub.wifiRSSI()`.
+* **Optional heartbeat LED:** `hub.setStatusLed(LED_BUILTIN)` produces a non-blocking double-blink when connected and turns off when Wi-Fi drops.
+* **MicroPython:** call `hub.ensure_wifi()` before `hub.sync()` in your loop, and `hub.ping()` to test connectivity.
 
 ## Quick start (MicroPython)
 

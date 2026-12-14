@@ -25,15 +25,25 @@ void setup() {
   Serial.print("NexHubIoT ");
   Serial.println(NEXHUB_IOT_VERSION);
   hub.setDebug(true);
+#ifdef LED_BUILTIN
+  hub.setStatusLed(LED_BUILTIN);  // double-blink heartbeat when Wi-Fi is connected
+#endif
+  hub.onWiFiChange([](bool connected) {
+    Serial.println(connected ? "Wi-Fi is up" : "Wi-Fi dropped — auto-reconnecting...");
+  });
   if (!hub.connectWiFi(WIFI_SSID, WIFI_PASSWORD)) {
-    Serial.println("Wi-Fi did not connect: check the name and password.");
+    Serial.println("Wi-Fi did not connect yet: check SSID and password (loop() will retry).");
     return;
   }
-  hub.set("connection_check", true);
-  if (hub.syncNow()) {
-    Serial.println("Connected to NexHub over a verified TLS connection.");
+  uint32_t ms = 0;
+  if (hub.ping(&ms)) {
+    Serial.print("Connected to NexHub over a verified TLS connection (");
+    Serial.print(ms);
+    Serial.println(" ms).");
   } else {
-    Serial.print("Not connected: ");
+    Serial.print("Not connected (HTTP ");
+    Serial.print(hub.lastHttpStatus());
+    Serial.print("): ");
     Serial.println(hub.lastError());
   }
 }
