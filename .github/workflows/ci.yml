@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feature/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-and-metadata:
+    name: MicroPython client & manifest checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check syntax
+        run: python3 -m py_compile micropython/nexhub_iot.py micropython/example_pico_w.py
+      - name: Run unit & manifest consistency tests
+        run: python3 -m unittest discover -s tests -v
+
+  build-firmware:
+    name: Build (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ESP32 (WaterTank)
+            platform: espressif32
+            board: esp32dev
+            example: examples/RoomHubWaterTank/RoomHubWaterTank.ino
+            extra_opts: "board_build.partitions = huge_app.csv"
+            extra_deps: ""
+          - name: ESP32 + MQTT Push (Gate)
+            platform: espressif32
+            board: esp32dev
+            example: examples/RoomHubGate/RoomHubGate.ino
+            extra_opts: "board_build.partitions = huge_app.csv"
+            extra_deps: "knolleary/PubSubClient@^2.8"
+          - name: ESP32 (SetupPortal)
+            platform: espressif32
+            board: esp32dev
+            example: examples/RoomHubSetupPortal/RoomHubSetupPortal.ino
+            extra_opts: "board_build.partitions = huge_app.csv"
+            extra_deps: ""
+          - name: ESP8266 (SetupPortal)
+            platform: espressif8266
+            board: d1_mini
+            example: examples/RoomHubSetupPortal/RoomHubSetupPortal.ino
+            extra_opts: ""
+            extra_deps: ""
+          - name: Pico W + MQTT Push (Gate)
+            platform: https://github.com/maxgerhardt/platform-raspberrypi.git
+            board: rpipicow
+            example: examples/RoomHubGate/RoomHubGate.ino
+            extra_opts: "board_build.core = earlephilhower"
+            extra_deps: "knolleary/PubSubClient@^2.8"
+          - name: UNO R4 WiFi (WaterTank)
+            platform: renesas-ra
+            board: uno_r4_wifi
+            example: examples/RoomHubWaterTank/RoomHubWaterTank.ino
+            extra_opts: ""
+            extra_deps: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: ${{ runner.os }}-pio-${{ matrix.board }}-${{ hashFiles('library.json') }}
+          restore-keys: ${{ runner.os }}-pio-${{ matrix.board }}-
+      - name: Install PlatformIO
+        run: pip install --quiet platformio
+      - name: Compile example
+        run: |
+          mkdir -p /tmp/pio-ci/src
+          cp "${{ matrix.example }}" /tmp/pio-ci/src/main.cpp
+          cat > /tmp/pio-ci/platformio.ini <<'EOF'
+          [env:ci]
+          platform = ${{ matrix.platform }}
+          board = ${{ matrix.board }}
+          framework = arduino
+          ${{ matrix.extra_opts }}
+          lib_deps =
+            bblanchon/ArduinoJson@^7.0.0
+            symlink://${{ github.workspace }}
+            ${{ matrix.extra_deps }}
+          EOF
+          pio run -d /tmp/pio-ci

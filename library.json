@@ -5,7 +5,7 @@
   "keywords": ["iot", "nexhub", "roomhub", "esp32", "esp8266", "pico-w", "uno-r4", "telemetry", "remote-control", "mqtt"],
   "repository": {
     "type": "git",
-    "url": "https://github.com/nfloval/NexHubIoT.git"
+    "url": "https://github.com/nfloval1739/NexHubIoT.git"
   },
   "authors": [
     {

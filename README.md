@@ -1,5 +1,8 @@
 # NexHubIoT
 
+[![CI](https://github.com/nfloval1739/NexHubIoT/actions/workflows/ci.yml/badge.svg)](https://github.com/nfloval1739/NexHubIoT/actions/workflows/ci.yml)
+[![Licence: MIT](https://img.shields.io/badge/Licence-MIT-blue.svg)](LICENSE)
+
 Official client library for **NexHub** (`my.govalid.org`) and **RoomHub** (`roomhub.me`). Send live sensor readings, instant alarms, and offline history over verified HTTPS, receive confirmed remote switches, momentary triggers, sliders, and text commands, and optionally accept sub-second commands over verified MQTTS.
 
 Every connection **checks the server certificate by default**, so a board only ever talks to the real server and its device token cannot be intercepted in transit.
@@ -19,7 +22,7 @@ Classic 8-bit boards without Wi-Fi/TLS (such as the Arduino UNO R3) are not supp
 ## Installation
 
 ### Arduino IDE
-1. **Sketch → Include Library → Manage Libraries…**, search for **NexHubIoT** and install it (or install the `.zip` via **Add .ZIP Library…**).
+1. Download `NexHubIoT-1.3.0.zip` from the [GitHub Releases](https://github.com/nfloval1739/NexHubIoT/releases) page (or from your RoomHub/NexHub dashboard) and install it via **Sketch → Include Library → Add .ZIP Library…**.
 2. Install **ArduinoJson** (version 7 or newer) from the Library Manager.
 3. Optional — for sub-second commands over MQTT push (ESP32 and Pico W): install **PubSubClient** (`>= 2.8`) and add `#include <PubSubClient.h>` **above** `#include <NexHubIoT.h>`.
 4. ESP32: the HTTPS + setup stack is large. If the sketch does not fit in the default 1.25 MB partition, select **Tools → Partition Scheme → Huge APP**. You can also define `NEXHUB_IOT_DISABLE_SETUP` or `NEXHUB_IOT_DISABLE_PUSH` before including `NexHubIoT.h` to omit features you do not need.
@@ -28,7 +31,7 @@ Classic 8-bit boards without Wi-Fi/TLS (such as the Arduino UNO R3) are not supp
 ```ini
 lib_deps =
   bblanchon/ArduinoJson@^7.0.0
-  nexhub/NexHubIoT@^1.3.0
+  https://github.com/nfloval1739/NexHubIoT.git#v1.3.0
   ; Optional for instant MQTT push on ESP32 / Pico W:
   ; knolleary/PubSubClient@^2.8
 ```
@@ -42,10 +45,10 @@ board_build.core = earlephilhower
 ```
 
 ### MicroPython (Pico W / ESP32, MicroPython 1.23 or newer)
-Copy `micropython/nexhub_iot.py` onto the board, or install it with `mip`:
+Copy `micropython/nexhub_iot.py` onto the board, or install it directly with `mip`:
 ```python
 import mip
-mip.install("github:nfloval/NexHubIoT/micropython/nexhub_iot.py")
+mip.install("github:nfloval1739/NexHubIoT/micropython/nexhub_iot.py")
 ```
 
 ## Quick start (Arduino C++)

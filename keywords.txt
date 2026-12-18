@@ -1,0 +1,63 @@
+#######################################
+# Syntax Colouring Map for NexHubIoT
+#######################################
+
+#######################################
+# Datatypes (KEYWORD1)
+#######################################
+NexHubIoT	KEYWORD1
+
+#######################################
+# Methods and Functions (KEYWORD2)
+#######################################
+connectWiFi	KEYWORD2
+setWiFiReconnectInterval	KEYWORD2
+onWiFiChange	KEYWORD2
+setStatusLed	KEYWORD2
+setFirmwareVersion	KEYWORD2
+setSyncInterval	KEYWORD2
+setDebug	KEYWORD2
+setReportNetwork	KEYWORD2
+setCACert	KEYWORD2
+setInsecureTLS	KEYWORD2
+setTimeServers	KEYWORD2
+setRestoreDesiredState	KEYWORD2
+defaultRootCA	KEYWORD2
+set	KEYWORD2
+sendEvery	KEYWORD2
+sendNow	KEYWORD2
+event	KEYWORD2
+setHistoryInterval	KEYWORD2
+historyCount	KEYWORD2
+onToggle	KEYWORD2
+onTrigger	KEYWORD2
+onSlider	KEYWORD2
+onText	KEYWORD2
+loop	KEYWORD2
+syncNow	KEYWORD2
+ping	KEYWORD2
+setPushEnabled	KEYWORD2
+pushConnected	KEYWORD2
+beginWithSetup	KEYWORD2
+startSetup	KEYWORD2
+setupActive	KEYWORD2
+setSetupButton	KEYWORD2
+setSetupFallback	KEYWORD2
+forgetSettings	KEYWORD2
+isConnected	KEYWORD2
+wifiRSSI	KEYWORD2
+macAddress	KEYWORD2
+lastHttpStatus	KEYWORD2
+lastError	KEYWORD2
+timeIsSet	KEYWORD2
+effectiveSyncIntervalMs	KEYWORD2
+serverSupports	KEYWORD2
+
+#######################################
+# Constants (LITERAL1)
+#######################################
+NEXHUB_IOT_VERSION	LITERAL1
+NEXHUB_IOT_DEFAULT_ENDPOINT	LITERAL1
+NEXHUB_IOT_ROOMHUB_ENDPOINT	LITERAL1
+NEXHUB_IOT_HAS_PUSH	LITERAL1
+NEXHUB_IOT_HAS_SETUP	LITERAL1
