@@ -10,9 +10,29 @@
 // Any date after 2023-11-14 means the clock was set (boards boot in 1970 or 2021).
 static const time_t NEXHUB_IOT_MIN_VALID_TIME = 1700000000;
 
+// Earliest gap between an early sync and the previous one.
+static const uint32_t NEXHUB_IOT_EVENT_GAP_MS = 2000;
+static const uint32_t NEXHUB_IOT_FOLLOW_UP_GAP_MS = 1000;
+
 NexHubIoT::NexHubIoT(const char* deviceToken, const char* endpoint)
     : _token(deviceToken ? deviceToken : ""),
-      _endpoint(endpoint ? endpoint : NEXHUB_IOT_DEFAULT_ENDPOINT) {}
+      _endpoint(endpoint && endpoint[0] ? endpoint : NEXHUB_IOT_DEFAULT_ENDPOINT) {
+#if NEXHUB_IOT_HAS_PUSH
+  _mqtt.setClient(_pushTls);
+#endif
+}
+
+NexHubIoT::~NexHubIoT() {
+#if NEXHUB_IOT_HAS_PUSH
+  _pushStop();
+#endif
+#if NEXHUB_IOT_HAS_SETUP
+  if (_setupActive) _closeSetup();
+#endif
+#if defined(ESP8266) || defined(ARDUINO_ARCH_RP2040)
+  delete _trustAnchors;
+#endif
+}
 
 bool NexHubIoT::connectWiFi(const char* ssid, const char* password, uint32_t timeoutMs) {
   _wifiSsid = ssid ? ssid : "";
@@ -78,13 +98,24 @@ void NexHubIoT::setSyncInterval(uint32_t intervalMs) {
   _syncIntervalMs = intervalMs < 1000 ? 1000 : intervalMs;
 }
 
+void NexHubIoT::setReportNetwork(bool enabled) {
+  _reportNetwork = enabled;
+}
+
 void NexHubIoT::setCACert(const char* rootCAPem) {
   _caCert = rootCAPem;
 #if defined(ESP8266) || defined(ARDUINO_ARCH_RP2040)
-  delete _trustAnchors;  // re-parsed with the new roots on the next sync
+  delete _trustAnchors;  // re-parsed with the new roots on the next connection
   _trustAnchors = nullptr;
 #endif
 }
+
+#if defined(ESP8266) || defined(ARDUINO_ARCH_RP2040)
+BearSSL::X509List* NexHubIoT::_trustAnchorList() {
+  if (!_trustAnchors) _trustAnchors = new BearSSL::X509List(_caCert ? _caCert : NEXHUB_IOT_ROOT_CA);
+  return _trustAnchors;
+}
+#endif
 
 void NexHubIoT::setInsecureTLS(bool insecure) {
   _insecureTls = insecure;
@@ -150,6 +181,26 @@ bool NexHubIoT::isConnected() const {
 
 int32_t NexHubIoT::wifiRSSI() const {
   return isConnected() ? static_cast<int32_t>(WiFi.RSSI()) : 0;
+}
+
+String NexHubIoT::macAddress() const {
+#if defined(ARDUINO_UNOR4_WIFI)
+  return String("");  // the UNO R4 Wi-Fi module's byte order is not documented; never report a wrong MAC
+#else
+  uint8_t mac[6] = {0};
+  WiFi.macAddress(mac);
+  char buf[18];
+  snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  return String(buf);
+#endif
+}
+
+bool NexHubIoT::serverSupports(const char* feature) const {
+  if (!feature) return false;
+  if (strcmp(feature, "events") == 0) return _features & FEATURE_EVENTS;
+  if (strcmp(feature, "history") == 0) return _features & FEATURE_HISTORY;
+  if (strcmp(feature, "push") == 0) return _features & FEATURE_PUSH;
+  return false;
 }
 
 void NexHubIoT::_updateStatusLed(uint32_t now, bool connected) {
@@ -243,6 +294,25 @@ void NexHubIoT::sendEvery(uint32_t intervalMs, const char* key, const char* valu
   }
 }
 
+void NexHubIoT::sendNow() {
+  _eventPending = true;
+}
+
+void NexHubIoT::event(const char* key, float value) {
+  set(key, value);
+  sendNow();
+}
+
+void NexHubIoT::event(const char* key, bool value) {
+  set(key, value);
+  sendNow();
+}
+
+void NexHubIoT::event(const char* key, const char* value) {
+  set(key, value);
+  sendNow();
+}
+
 void NexHubIoT::onToggle(const char* key, ToggleHandler handler) {
   if (!key || _handlerCount >= NEXHUB_IOT_MAX_HANDLERS) return;
   HandlerSlot& slot = _handlers[_handlerCount++];
@@ -276,6 +346,10 @@ void NexHubIoT::onText(const char* key, TextHandler handler) {
 }
 
 void NexHubIoT::_queueAck(const String& id, bool ok, const String& error) {
+  if (id.length() == 0) return;
+  for (uint8_t i = 0; i < _ackCount; i++) {
+    if (_acks[i].id == id) return;  // already waiting to be sent
+  }
   if (_ackCount >= NEXHUB_IOT_MAX_ACKS) return;
   _acks[_ackCount].id = id;
   _acks[_ackCount].ok = ok;
@@ -283,7 +357,36 @@ void NexHubIoT::_queueAck(const String& id, bool ok, const String& error) {
   _ackCount++;
 }
 
+bool NexHubIoT::_alreadyRan(const String& id) const {
+  for (uint8_t i = 0; i < NEXHUB_IOT_RECENT_COMMANDS; i++) {
+    if (_recentCommands[i].length() > 0 && _recentCommands[i] == id) return true;
+  }
+  return false;
+}
+
+void NexHubIoT::_rememberCommand(const String& id) {
+  _recentCommands[_recentCommandNext] = id;
+  _recentCommandNext = (_recentCommandNext + 1) % NEXHUB_IOT_RECENT_COMMANDS;
+}
+
+bool NexHubIoT::_asBool(JsonVariantConst val) {
+  if (val.is<bool>()) return val.as<bool>();
+  if (val.is<const char*>()) {
+    String s = val.as<const char*>();
+    s.trim();
+    s.toLowerCase();
+    return s == "on" || s == "true" || s == "1" || s == "yes";
+  }
+  if (val.is<float>()) return val.as<float>() != 0.0f;
+  return false;
+}
+
+// Runs one command at most once (PROTOCOL.md §2.3) and queues its acknowledgement.
 void NexHubIoT::_dispatchCommand(const String& id, const String& channel, JsonVariantConst val) {
+  if (id.length() > 0 && _alreadyRan(id)) {
+    _queueAck(id, true);
+    return;
+  }
   bool handled = false;
   for (uint8_t i = 0; i < _handlerCount; i++) {
     if (_handlers[i].key != channel) continue;
@@ -291,7 +394,7 @@ void NexHubIoT::_dispatchCommand(const String& id, const String& channel, JsonVa
     switch (_handlers[i].kind) {
       case HandlerKind::TOGGLE:
         if (_handlers[i].toggleCb) {
-          bool on = val.as<bool>();
+          bool on = _asBool(val);
           _handlers[i].toggleCb(on);
           set(channel.c_str(), on);
         }
@@ -315,11 +418,30 @@ void NexHubIoT::_dispatchCommand(const String& id, const String& channel, JsonVa
         break;
     }
   }
+  if (id.length() > 0) _rememberCommand(id);
   _queueAck(id, handled, handled ? "" : "No handler registered");
+}
+
+void NexHubIoT::_dispatchCommands(JsonArrayConst cmds) {
+  if (cmds.isNull()) return;
+  for (JsonObjectConst cmd : cmds) {
+    String id = cmd["id"] | "";
+    String ch = cmd["channel"] | "";
+    if (ch.length() == 0) continue;
+    _dispatchCommand(id, ch, cmd["value"]);
+  }
 }
 
 void NexHubIoT::loop() {
   uint32_t now = millis();
+
+#if NEXHUB_IOT_HAS_SETUP
+  if (_setupActive) {
+    _setupLoop(now);
+    now = millis();
+  }
+#endif
+
   bool connected = isConnected();
   _updateStatusLed(now, connected);
 
@@ -335,20 +457,37 @@ void NexHubIoT::loop() {
         String(ip[2]) + "." + String(ip[3]) + ", RSSI: " + String(wifiRSSI()) + " dBm"
       );
     } else {
-      _wifiDisconnectedSinceMs = now;
+      _wifiDisconnectedSinceMs = now ? now : 1;
+      _serverReachable = false;
+#if NEXHUB_IOT_HAS_PUSH
+      _pushDisconnect();
+#endif
       _log("Wi-Fi disconnected");
     }
     if (_wifiChangeCb) _wifiChangeCb(connected);
   }
 
-  // Non-blocking auto-reconnect when Wi-Fi drops.
   if (!connected) {
+    _snapshotHistory(now);
+#if NEXHUB_IOT_HAS_SETUP
+    // Wi-Fi gone for a long time (new router, changed password): open the setup page by itself.
+    if (
+      _setupConfigured && !_setupActive && _setupFallbackMs > 0 && _wifiDisconnectedSinceMs != 0 &&
+      (now - _wifiDisconnectedSinceMs) >= _setupFallbackMs
+    ) {
+      _openSetup(false);
+    }
+  #if defined(ARDUINO_ARCH_RP2040)
+    if (_setupActive) return;  // the Pico W radio serves the setup page instead of retrying
+  #endif
+#endif
+    // Non-blocking auto-reconnect when Wi-Fi drops.
     if (
       _wifiSsid.length() > 0 &&
       (now - _wifiDisconnectedSinceMs) >= _wifiReconnectIntervalMs &&
       (_lastWifiAttemptMs == 0 || (now - _lastWifiAttemptMs) >= _wifiReconnectIntervalMs)
     ) {
-      _lastWifiAttemptMs = now;
+      _lastWifiAttemptMs = now ? now : 1;
       _log("Reconnecting Wi-Fi...");
     #if defined(ESP32)
       WiFi.disconnect(false);
@@ -360,6 +499,15 @@ void NexHubIoT::loop() {
     return;
   }
 
+  // Wi-Fi is up but the server is not answering: keep readings for later.
+  if (!_serverReachable && _consecutiveFailures > 0) {
+    _snapshotHistory(now);
+  }
+
+#if NEXHUB_IOT_HAS_PUSH
+  _pushLoop(now);
+#endif
+
   // Exponential back-off up to 60s on repeated HTTP errors.
   uint32_t backoff = _syncIntervalMs;
   if (_consecutiveFailures > 0) {
@@ -368,9 +516,23 @@ void NexHubIoT::loop() {
     if (backoff > 60000) backoff = 60000;
   }
 
-  if (_lastSyncMs == 0 || (now - _lastSyncMs) >= backoff) {
-    _lastSyncMs = now;
-    syncNow();
+  uint32_t sinceLast = now - _lastSyncMs;
+  bool due = (_lastSyncMs == 0 || sinceLast >= backoff);
+  bool early = _consecutiveFailures == 0 && _lastSyncMs != 0 && (
+    (_eventPending && sinceLast >= NEXHUB_IOT_EVENT_GAP_MS) ||
+    (_ackSyncPending && sinceLast >= NEXHUB_IOT_FOLLOW_UP_GAP_MS)
+  );
+  if (!due && !early) return;
+
+  const char* reason = !_bootSyncDone ? "boot" : (_eventPending ? "event" : (_ackSyncPending ? "ack" : "interval"));
+  bool wasEvent = _eventPending;
+  _eventPending = false;
+  _ackSyncPending = false;
+  _lastSyncMs = now ? now : 1;
+  if (_sync(reason)) {
+    _bootSyncDone = true;
+  } else if (wasEvent) {
+    _eventPending = true;  // still important: send it as an event once the server answers
   }
 }
 
@@ -382,6 +544,10 @@ String NexHubIoT::_pingUrl() const {
     return _endpoint.substring(0, _endpoint.length() - 5) + "/ping";
   }
   return String("https://my.govalid.org/api/v1/iot/ping/");
+}
+
+String NexHubIoT::_clientHeader() const {
+  return String("NexHubIoT-Arduino/") + NEXHUB_IOT_VERSION + " (" + NEXHUB_IOT_BOARD + ")";
 }
 
 bool NexHubIoT::ping(uint32_t* latencyMs) {
@@ -415,6 +581,51 @@ bool NexHubIoT::ping(uint32_t* latencyMs) {
 }
 
 bool NexHubIoT::syncNow() {
+  bool ok = _sync(_bootSyncDone ? "interval" : "boot");
+  if (ok) _bootSyncDone = true;
+  return ok;
+}
+
+void NexHubIoT::_addNetwork(JsonDocument& doc) const {
+  JsonObject net = doc["net"].to<JsonObject>();
+  net["rssi"] = wifiRSSI();
+  String mac = macAddress();
+  if (mac.length() > 0) net["mac"] = mac;
+  IPAddress ip = WiFi.localIP();
+  net["ip"] = String(ip[0]) + "." + String(ip[1]) + "." + String(ip[2]) + "." + String(ip[3]);
+}
+
+void NexHubIoT::_readServerInfo(JsonObjectConst data) {
+  uint8_t features = 0;
+  JsonArrayConst list = data["features"];
+  if (!list.isNull()) {
+    for (JsonVariantConst v : list) {
+      const char* name = v.as<const char*>();
+      if (!name) continue;
+      if (strcmp(name, "events") == 0) features |= FEATURE_EVENTS;
+      else if (strcmp(name, "history") == 0) features |= FEATURE_HISTORY;
+      else if (strcmp(name, "push") == 0) features |= FEATURE_PUSH;
+    }
+  }
+  _features = features;
+  uint32_t maxBody = data["max_body"] | 4096UL;
+  if (maxBody < 1024) maxBody = 1024;
+  if (maxBody > 65535) maxBody = 65535;
+  _maxBody = static_cast<uint16_t>(maxBody);
+
+#if NEXHUB_IOT_HAS_PUSH
+  JsonObjectConst mqtt = data["push"]["mqtt"];
+  if (_pushEnabled && (_features & FEATURE_PUSH) && !mqtt.isNull()) {
+    _configurePush(mqtt);
+  } else {
+    _pushStop();
+  }
+#endif
+}
+
+// One round-trip of PROTOCOL.md §2: values, acknowledgements, network facts and
+// (when the server supports it) offline history out; commands and settings in.
+bool NexHubIoT::_sync(const char* reason) {
   if (_token.length() == 0) {
     _lastError = "No device token";
     return false;
@@ -430,7 +641,7 @@ bool NexHubIoT::syncNow() {
 
   JsonDocument reqDoc;
   reqDoc["fw"] = _fwVersion;
-
+  if (reason && strcmp(reason, "interval") != 0) reqDoc["reason"] = reason;
   JsonObject stateObj = reqDoc["state"].to<JsonObject>();
   for (uint8_t i = 0; i < _stateCount; i++) {
     switch (_state[i].kind) {
@@ -440,7 +651,6 @@ bool NexHubIoT::syncNow() {
       default: break;
     }
   }
-
   if (_ackCount > 0) {
     JsonArray acksArr = reqDoc["acks"].to<JsonArray>();
     for (uint8_t i = 0; i < _ackCount; i++) {
@@ -450,25 +660,40 @@ bool NexHubIoT::syncNow() {
       if (_acks[i].error.length() > 0) a["error"] = _acks[i].error;
     }
   }
+  if (_reportNetwork) _addNetwork(reqDoc);
+
+  uint8_t historySent = 0;
+  if ((_features & FEATURE_HISTORY) && _historyCount > 0) {
+    size_t budget = _maxBody > 512 ? _maxBody - 256 : _maxBody;  // headroom for escaping and rounding
+    historySent = _addHistory(reqDoc, budget);
+  }
 
   String body;
   serializeJson(reqDoc, body);
+  reqDoc.clear();
 
   String response;
   if (!_postJson(body, response)) {
     _consecutiveFailures++;
+    // A 4xx answer means the server is there (wrong token, bad value): only network trouble and 5xx keep history.
+    _serverReachable = (_lastHttpStatus >= 400 && _lastHttpStatus < 500);
+    if (_lastHttpStatus == 413 && historySent > 0 && _historyBatch > 1) {
+      _historyBatch = _historyBatch / 2;
+    }
     return false;
   }
-
   _consecutiveFailures = 0;
   _ackCount = 0;
   _lastError = "";
+  _serverReachable = true;
+  _lastSnapshotMs = 0;
+  if (historySent > 0) _dropHistory(historySent);
 
   JsonDocument resDoc;
   DeserializationError err = deserializeJson(resDoc, response);
   if (err) {
     _log(String("JSON parse error: ") + err.c_str());
-    return false;
+    return true;  // the server accepted the request; nothing to apply
   }
 
   JsonObjectConst data = resDoc["data"];
@@ -478,15 +703,19 @@ bool NexHubIoT::syncNow() {
   if (nextMs >= 1000 && nextMs <= 3600000) {
     _syncIntervalMs = nextMs;
   }
+  _readServerInfo(data);
 
-  JsonArrayConst cmds = data["commands"];
-  if (!cmds.isNull()) {
-    for (JsonObjectConst cmd : cmds) {
-      String id = cmd["id"].as<String>();
-      String ch = cmd["channel"].as<String>();
-      _dispatchCommand(id, ch, cmd["value"]);
+  if (_historyCount > 0) {
+    if (_features & FEATURE_HISTORY) {
+      _ackSyncPending = true;  // more saved readings: send the next part soon
+    } else {
+      _log("Server does not take offline history; dropping " + String(_historyCount) + " saved readings");
+      _dropHistory(_historyCount);
     }
   }
+
+  _dispatchCommands(data["commands"]);
+  if (_ackCount > 0) _ackSyncPending = true;  // report results without waiting a full interval
 
   if (_restoreDesired && !_desiredRestored) {
     _desiredRestored = true;  // once per start-up, so local changes are never overridden
@@ -495,7 +724,7 @@ bool NexHubIoT::syncNow() {
   return true;
 }
 
-// Apply the last switch / slider / text values set from NexHub, once after
+// Apply the last switch / slider / text values set from the server, once after
 // start-up. Values the board already reports (or that a command just set) are
 // left alone.
 void NexHubIoT::_applyDesiredState(JsonObjectConst desired) {
@@ -510,8 +739,9 @@ void NexHubIoT::_applyDesiredState(JsonObjectConst desired) {
     for (uint8_t j = 0; j < _stateCount; j++) {
       if (_state[j].key == h.key) { current = &_state[j]; break; }
     }
+
     if (h.kind == HandlerKind::TOGGLE && h.toggleCb) {
-      bool on = val.as<bool>();
+      bool on = _asBool(val);
       if (current && current->kind == ValueKind::BOOL && current->boolVal == on) continue;
       _log("Restoring " + h.key);
       h.toggleCb(on);
@@ -557,6 +787,7 @@ bool NexHubIoT::_httpRequest(const char* method, const String& urlIn, const Stri
   }
   http.setTimeout(10000);
   http.addHeader("Authorization", "Bearer " + _token);
+  http.addHeader("X-NexHub-Client", _clientHeader());
   if (!isGet) {
     http.addHeader("Content-Type", "application/json");
   }
@@ -582,8 +813,7 @@ bool NexHubIoT::_httpRequest(const char* method, const String& urlIn, const Stri
   if (_insecureTls) {
     client.setInsecure();
   } else {
-    if (!_trustAnchors) _trustAnchors = new BearSSL::X509List(_caCert ? _caCert : NEXHUB_IOT_ROOT_CA);
-    client.setTrustAnchors(_trustAnchors);
+    client.setTrustAnchors(_trustAnchorList());
   }
   HTTPClient http;
   if (!http.begin(client, urlIn)) {
@@ -592,6 +822,7 @@ bool NexHubIoT::_httpRequest(const char* method, const String& urlIn, const Stri
   }
   http.setTimeout(10000);
   http.addHeader("Authorization", "Bearer " + _token);
+  http.addHeader("X-NexHub-Client", _clientHeader());
   if (!isGet) {
     http.addHeader("Content-Type", "application/json");
   }
@@ -633,6 +864,7 @@ bool NexHubIoT::_httpRequest(const char* method, const String& urlIn, const Stri
   client.print(String(isGet ? "GET " : "POST ") + path + " HTTP/1.0\r\n");
   client.print("Host: " + host + "\r\n");
   client.print("Authorization: Bearer " + _token + "\r\n");
+  client.print("X-NexHub-Client: " + _clientHeader() + "\r\n");
   if (!isGet) {
     client.print("Content-Type: application/json\r\n");
     client.print("Content-Length: " + String(body.length()) + "\r\n");

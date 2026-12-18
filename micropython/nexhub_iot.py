@@ -1,14 +1,17 @@
 """
-NexHubIoT — single-file MicroPython & Python client for NexHub IoT blocks.
+NexHubIoT — single-file MicroPython & Python client for NexHub and RoomHub IoT.
 
 Targets:
   - Raspberry Pi Pico W / Pico 2 W and ESP32 (MicroPython 1.23 or newer)
   - Raspberry Pi / Linux / desktop (CPython 3)
 
+Speaks the NexHub IoT Sync Protocol v1.3 (PROTOCOL.md) against both NexHub
+(my.govalid.org) and RoomHub (roomhub.me).
+
 Every HTTPS connection checks the server certificate against the root
 certificates below (Google Trust Services, Let's Encrypt, SSL.com), so the
-board only ever talks to the real NexHub server. Certificate checks need the
-real date, so on MicroPython the clock is set over NTP before the first sync.
+board only ever talks to the real server. Certificate checks need the real
+date, so on MicroPython the clock is set over NTP before the first sync.
 """
 import json
 import time
@@ -23,9 +26,10 @@ try:
 except ImportError:
     import usocket as socket  # type: ignore
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 DEFAULT_ENDPOINT = "https://my.govalid.org/api/v1/iot/sync/"
+ROOMHUB_ENDPOINT = "https://roomhub.me/api/v1/iot/sync/"
 
 # Root certificates, kept in step with src/NexHubIoTCerts.h (tools/update_root_ca.md).
 ROOT_CA_PEM = """-----BEGIN CERTIFICATE-----
@@ -216,6 +220,10 @@ Ic2wBlX7Jz9TkHCpBB5XJ7k=
 """
 
 _MICROPYTHON = hasattr(time, "ticks_ms")
+# MicroPython on ESP32/RP2040 uses 2000-01-01 as epoch; CPython uses 1970-01-01.
+_EPOCH_OFFSET = 946684800 if time.gmtime(0)[0] == 2000 else 0
+_MAX_RECENT_COMMANDS = 12
+_MAX_HISTORY_PER_SYNC = 20
 
 
 class NexHubError(Exception):
@@ -224,6 +232,26 @@ class NexHubError(Exception):
 
 def _clock_is_set():
     return time.localtime()[0] >= 2024
+
+
+def _unix_time():
+    return int(time.time()) + _EPOCH_OFFSET
+
+
+def as_bool(value):
+    """Interpret booleans, 1/0, and 'ON'/'OFF'/'true'/'false'/'yes' strings."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("on", "true", "1", "yes")
+    if isinstance(value, (int, float)):
+        return value != 0
+    return False
+
+
+def _client_header():
+    runtime = "NexHubIoT-MicroPython" if _MICROPYTHON else "NexHubIoT-Python"
+    return "%s/%s" % (runtime, __version__)
 
 
 def _split_url(url):
@@ -308,13 +336,18 @@ def https_post(url, body, headers, ca_pem=ROOT_CA_PEM, insecure=False, timeout=1
 
 class NexHubIoT:
     def __init__(self, device_token, endpoint=DEFAULT_ENDPOINT, firmware_version="1.0.0",
-                 ca_pem=None, insecure=False, ntp_host="pool.ntp.org", restore_desired=True):
+                 ca_pem=None, insecure=False, ntp_host="pool.ntp.org", restore_desired=True,
+                 report_network=True, history_size=24, history_interval_s=60):
         """
-        ca_pem:          trust these PEM roots instead of the bundled ones.
-        insecure:        switch the certificate check off. Local testing only:
-                         anyone on the network path could read the device token.
-        restore_desired: after start-up, apply the switch/slider/text values last
-                         set from NexHub once (via your on_control callbacks).
+        endpoint:           DEFAULT_ENDPOINT (NexHub) or ROOMHUB_ENDPOINT (RoomHub).
+        ca_pem:             trust these PEM roots instead of the bundled ones.
+        insecure:           switch the certificate check off. Local testing only:
+                            anyone on the network path could read the device token.
+        restore_desired:    after start-up, apply the switch/slider/text values last
+                            set from the server once (via your callbacks).
+        report_network:     attach Wi-Fi RSSI, MAC and IP on MicroPython (default True).
+        history_size:       maximum offline snapshots kept in RAM (0 disables).
+        history_interval_s: minimum seconds between offline snapshots (0 disables).
         """
         self.token = device_token
         self.endpoint = endpoint
@@ -323,21 +356,43 @@ class NexHubIoT:
         self.insecure = insecure
         self.ntp_host = ntp_host
         self.restore_desired = restore_desired
+        self.report_network = report_network
+        self.history_size = max(0, int(history_size))
+        self.history_interval_s = 0 if history_interval_s <= 0 else max(10, int(history_interval_s))
         self.sync_interval_ms = 5000
         self.state = {}
         self.desired = {}
+        self.features = ()
+        self.max_body = 4096
+        self.push_config = None
         self.last_error = ""
         self.last_status = 0
         self.last_latency_ms = 0
+        self.retry_after_ms = 0
         self._wifi_ssid = ""
         self._wifi_pass = ""
         self._wifi_down_since = 0
         self._last_wifi_attempt = 0
         self._handlers = {}
         self._pending_acks = []
+        self._recent_commands = []
+        self._history = []
+        self._history_batch = _MAX_HISTORY_PER_SYNC
+        self._last_snapshot_s = 0
+        self._boot_sync_done = False
+        self._event_pending = False
+        self._ack_sync_pending = False
         self._desired_restored = False
         if insecure:
             print("[NexHubIoT] WARNING: certificate check is OFF (insecure=True). Use only for local testing.")
+
+    @property
+    def history_count(self):
+        return len(self._history)
+
+    def server_supports(self, feature):
+        """Return True when the server announced `feature` ('events', 'history' or 'push')."""
+        return feature in self.features
 
     def connect_wifi(self, ssid, password, timeout_s=15):
         """Connect to Wi-Fi on MicroPython boards (no-op on CPython)."""
@@ -371,6 +426,7 @@ class NexHubIoT:
         if wlan.isconnected():
             self._wifi_down_since = 0
             return True
+        self.record_history()
         now = time.time()
         if not self._wifi_down_since:
             self._wifi_down_since = now
@@ -382,6 +438,46 @@ class NexHubIoT:
                 pass
             wlan.connect(self._wifi_ssid, self._wifi_pass)
         return False
+
+    def mac_address(self):
+        """Return the Wi-Fi MAC address as 'AA:BB:CC:DD:EE:FF' on MicroPython, or '' on CPython."""
+        try:
+            import network
+            wlan = network.WLAN(network.STA_IF)
+            raw = wlan.config("mac")
+            if raw and len(raw) == 6:
+                return ":".join("%02X" % b for b in raw)
+        except Exception:
+            pass
+        return ""
+
+    def _collect_network(self):
+        if not self.report_network:
+            return None
+        try:
+            import network
+            wlan = network.WLAN(network.STA_IF)
+            if not wlan.isconnected():
+                return None
+            net = {}
+            try:
+                rssi = wlan.status("rssi")
+                if isinstance(rssi, (int, float)) and -130 <= rssi <= 0:
+                    net["rssi"] = int(rssi)
+            except Exception:
+                pass
+            mac = self.mac_address()
+            if mac:
+                net["mac"] = mac
+            try:
+                ip = wlan.ifconfig()[0]
+                if ip and ip != "0.0.0.0":
+                    net["ip"] = ip
+            except Exception:
+                pass
+            return net or None
+        except ImportError:
+            return None
 
     def _ping_url(self):
         if self.endpoint.endswith("/sync/"):
@@ -395,7 +491,10 @@ class NexHubIoT:
         if not self.insecure and not self.ensure_time():
             self.last_error = "Waiting for network time (NTP); certificates cannot be checked without the date."
             return False
-        headers = {"Authorization": "Bearer " + self.token}
+        headers = {
+            "Authorization": "Bearer " + self.token,
+            "X-NexHub-Client": _client_header(),
+        }
         url = self._ping_url()
         if self.firmware_version:
             url += ("&" if "?" in url else "?") + "fw=" + self.firmware_version
@@ -440,69 +539,249 @@ class NexHubIoT:
         """Buffer a sensor reading or state value for the next sync."""
         self.state[key] = value
 
+    def event(self, key, value):
+        """Set a critical value and sync straight away with reason='event'."""
+        self.set(key, value)
+        return self.send_now()
+
+    def send_now(self):
+        """Sync immediately with reason='event'; stays pending if offline."""
+        self._event_pending = True
+        ok = self.sync(reason="event")
+        if ok:
+            self._event_pending = False
+        return ok
+
     def on_control(self, channel, callback):
         """Register a callback `fn(value)` for toggle, button, slider, or text commands."""
-        self._handlers[channel] = callback
+        self._handlers[channel] = ("raw", callback)
 
-    def sync(self):
-        """Send buffered state + acks to NexHub and dispatch incoming commands. Returns True on success."""
+    def on_toggle(self, channel, callback):
+        """Register a boolean switch callback `fn(is_on)` (accepts bool, 1/0, 'ON'/'OFF')."""
+        self._handlers[channel] = ("toggle", callback)
+
+    def on_trigger(self, channel, callback):
+        """Register a momentary trigger callback `fn()` (e.g. open gate)."""
+        self._handlers[channel] = ("trigger", callback)
+
+    def record_history(self, force=False):
+        """Save a timestamped snapshot of numeric/bool state while offline."""
+        if self.history_size <= 0 or (not force and self.history_interval_s <= 0):
+            return False
+        if not self.state or not _clock_is_set():
+            return False
+        now_s = _unix_time()
+        if not force and self._last_snapshot_s and (now_s - self._last_snapshot_s) < self.history_interval_s:
+            return False
+        snap = {}
+        for k, v in self.state.items():
+            if isinstance(v, (bool, int, float)):
+                snap[k] = v
+        if not snap:
+            return False
+        self._last_snapshot_s = now_s
+        if len(self._history) >= self.history_size:
+            self._history.pop(0)
+        self._history.append({"t": now_s, "state": snap})
+        return True
+
+    def _already_ran(self, cmd_id):
+        return bool(cmd_id) and cmd_id in self._recent_commands
+
+    def _remember_command(self, cmd_id):
+        if not cmd_id or cmd_id in self._recent_commands:
+            return
+        if len(self._recent_commands) >= _MAX_RECENT_COMMANDS:
+            self._recent_commands.pop(0)
+        self._recent_commands.append(cmd_id)
+
+    def _queue_ack(self, cmd_id, ok, error=""):
+        if not cmd_id:
+            return
+        for existing in self._pending_acks:
+            if existing["id"] == cmd_id:
+                return
+        entry = {"id": cmd_id, "ok": bool(ok)}
+        if not ok and error:
+            entry["error"] = str(error)[:200]
+        self._pending_acks.append(entry)
+
+    def handle_commands(self, commands):
+        """
+        Dispatch a list of protocol commands at most once each and queue their acks.
+        Safe to call from both sync() responses and an MQTT push subscriber.
+        """
+        ran = 0
+        for cmd in commands or ():
+            cmd_id = cmd.get("id", "")
+            channel = cmd.get("channel", "")
+            if not channel:
+                continue
+            if self._already_ran(cmd_id):
+                self._queue_ack(cmd_id, True)
+                continue
+            entry = self._handlers.get(channel)
+            if entry is None:
+                self._remember_command(cmd_id)
+                self._queue_ack(cmd_id, False, "No handler registered")
+                continue
+            kind, handler = entry
+            value = cmd.get("value")
+            try:
+                if kind == "toggle":
+                    on = as_bool(value)
+                    handler(on)
+                    self.state[channel] = on
+                elif kind == "trigger":
+                    handler()
+                else:
+                    handler(value)
+                    if cmd.get("mode") != "trigger":
+                        self.state[channel] = value
+                self._remember_command(cmd_id)
+                self._queue_ack(cmd_id, True)
+                ran += 1
+            except Exception as exc:
+                self._remember_command(cmd_id)
+                self._queue_ack(cmd_id, False, str(exc)[:180])
+        if self._pending_acks:
+            self._ack_sync_pending = True
+        return ran
+
+    def _pack_payload(self, reason, net_override=None):
+        payload = {"fw": self.firmware_version, "state": self.state}
+        if reason and reason != "interval":
+            payload["reason"] = reason
+        if self._pending_acks:
+            payload["acks"] = self._pending_acks[:20]
+        net = net_override if net_override is not None else self._collect_network()
+        if net:
+            payload["net"] = net
+
+        history_sent = 0
+        if self.server_supports("history") and self._history:
+            budget = max(512, self.max_body - 256)
+            limit = min(self._history_batch, _MAX_HISTORY_PER_SYNC, len(self._history))
+            batch = []
+            for item in self._history[:limit]:
+                batch.append(item)
+                payload["history"] = batch
+                if len(json.dumps(payload).encode("utf-8")) > budget:
+                    batch.pop()
+                    break
+            if batch:
+                payload["history"] = batch
+                history_sent = len(batch)
+            else:
+                payload.pop("history", None)
+        return json.dumps(payload), history_sent
+
+    def sync(self, reason=None, net=None):
+        """Send buffered state, acks, network info and offline history; dispatch incoming commands."""
         if not self.insecure and not self.ensure_time():
             self.last_error = "Waiting for network time (NTP); certificates cannot be checked without the date."
             return False
-        payload = {"fw": self.firmware_version, "state": self.state}
-        if self._pending_acks:
-            payload["acks"] = self._pending_acks
-        headers = {"Authorization": "Bearer " + self.token, "Content-Type": "application/json"}
+
+        if reason is None:
+            if not self._boot_sync_done:
+                reason = "boot"
+            elif self._event_pending:
+                reason = "event"
+            elif self._ack_sync_pending:
+                reason = "ack"
+            else:
+                reason = "interval"
+
+        body_str, history_sent = self._pack_payload(reason, net_override=net)
+        headers = {
+            "Authorization": "Bearer " + self.token,
+            "Content-Type": "application/json",
+            "X-NexHub-Client": _client_header(),
+        }
+        self.retry_after_ms = 0
         try:
-            status, body = https_post(self.endpoint, json.dumps(payload), headers,
+            status, body = https_post(self.endpoint, body_str, headers,
                                       ca_pem=self.ca_pem, insecure=self.insecure)
         except NexHubError as exc:
             self.last_error = str(exc)
+            self.record_history()
             return False
         except Exception as exc:
             self.last_error = "TLS or network error (certificate check failed?): %s" % exc
+            self.record_history()
             return False
+
         self.last_status = status
         if not (200 <= status < 300):
             self.last_error = "HTTP %d" % status
+            try:
+                err_doc = json.loads(body)
+                if isinstance(err_doc, dict):
+                    if err_doc.get("error"):
+                        self.last_error = "HTTP %d: %s" % (status, err_doc["error"])
+                    if isinstance(err_doc.get("retry_after_ms"), int):
+                        self.retry_after_ms = err_doc["retry_after_ms"]
+            except Exception:
+                pass
+            if status == 413 and history_sent > 0 and self._history_batch > 1:
+                self._history_batch = max(1, self._history_batch // 2)
+            elif status >= 500 or status < 0:
+                self.record_history()
             return False
+
         try:
             parsed = json.loads(body)
         except ValueError:
             self.last_error = "Bad JSON from server"
             return False
+
         self.last_error = ""
+        self._boot_sync_done = True
+        self._event_pending = False
+        self._ack_sync_pending = False
         self._pending_acks = []
+        self._last_snapshot_s = 0
+        if history_sent > 0:
+            del self._history[:history_sent]
+
         data = parsed.get("data") or {}
         next_ms = data.get("next_sync_ms")
         if isinstance(next_ms, int) and 1000 <= next_ms <= 3600000:
             self.sync_interval_ms = next_ms
 
+        raw_features = data.get("features")
+        if isinstance(raw_features, list):
+            self.features = tuple(str(f) for f in raw_features)
+        else:
+            self.features = ()
+
+        max_body = data.get("max_body")
+        if isinstance(max_body, int):
+            self.max_body = max(1024, min(65535, max_body))
+
+        push = data.get("push")
+        self.push_config = push.get("mqtt") if isinstance(push, dict) and isinstance(push.get("mqtt"), dict) else None
+
+        if self._history and not self.server_supports("history"):
+            self._history = []
+
         self.desired = data.get("desired") or {}
-        for cmd in data.get("commands") or []:
-            cmd_id = cmd.get("id", "")
-            channel = cmd.get("channel", "")
-            value = cmd.get("value")
-            handler = self._handlers.get(channel)
-            if handler is None:
-                self._pending_acks.append({"id": cmd_id, "ok": False, "error": "No handler registered"})
-                continue
-            try:
-                handler(value)
-                if cmd.get("mode") != "trigger":
-                    self.state[channel] = value
-                self._pending_acks.append({"id": cmd_id, "ok": True})
-            except Exception as exc:
-                self._pending_acks.append({"id": cmd_id, "ok": False, "error": str(exc)[:180]})
+        self.handle_commands(data.get("commands") or [])
 
         if self.restore_desired and not self._desired_restored:
             self._desired_restored = True  # once per start-up, so local changes are never overridden
             for channel, value in self.desired.items():
-                handler = self._handlers.get(channel)
-                if handler is not None and self.state.get(channel) != value:
+                entry = self._handlers.get(channel)
+                if entry is None:
+                    continue
+                kind, handler = entry
+                if kind == "trigger":
+                    continue
+                resolved = as_bool(value) if kind == "toggle" else value
+                if self.state.get(channel) != resolved:
                     try:
-                        handler(value)
-                        self.state[channel] = value
+                        handler(resolved)
+                        self.state[channel] = resolved
                     except Exception:
                         pass
         return True

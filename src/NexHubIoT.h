@@ -6,31 +6,43 @@
 #include <functional>
 #include <time.h>
 
-#define NEXHUB_IOT_VERSION "1.2.0"
+#define NEXHUB_IOT_VERSION "1.3.0"
 
 #if defined(ESP32)
   #include <WiFi.h>
   #include <WiFiClientSecure.h>
   #include <HTTPClient.h>
+  #define NEXHUB_IOT_BOARD "esp32"
 #elif defined(ESP8266)
   #include <ESP8266WiFi.h>
   #include <WiFiClientSecureBearSSL.h>
   #include <ESP8266HTTPClient.h>
+  #define NEXHUB_IOT_BOARD "esp8266"
 #elif defined(ARDUINO_UNOR4_WIFI)
   #include <WiFiS3.h>
   #include <WiFiSSLClient.h>
+  #define NEXHUB_IOT_BOARD "uno-r4-wifi"
 #elif defined(ARDUINO_ARCH_RP2040)
   #include <WiFi.h>
   #include <WiFiClientSecure.h>
   #include <HTTPClient.h>
+  #define NEXHUB_IOT_BOARD "pico-w"
 #else
   #error "NexHubIoT supports Tier-1 TLS-capable boards: ESP32, ESP8266, Arduino UNO R4 WiFi, and Raspberry Pi Pico W."
 #endif
 
+// ---------------------------------------------------------------------------
+// Servers
+// ---------------------------------------------------------------------------
 #ifndef NEXHUB_IOT_DEFAULT_ENDPOINT
 #define NEXHUB_IOT_DEFAULT_ENDPOINT "https://my.govalid.org/api/v1/iot/sync/"
 #endif
+// RoomHub (roomhub.me) speaks the same protocol: NexHubIoT hub(token, NEXHUB_IOT_ROOMHUB_ENDPOINT);
+#define NEXHUB_IOT_ROOMHUB_ENDPOINT "https://roomhub.me/api/v1/iot/sync/"
 
+// ---------------------------------------------------------------------------
+// Limits (override with -D or #define before including this header)
+// ---------------------------------------------------------------------------
 #ifndef NEXHUB_IOT_MAX_CHANNELS
 #define NEXHUB_IOT_MAX_CHANNELS 16
 #endif
@@ -43,6 +55,70 @@
 #define NEXHUB_IOT_MAX_ACKS 16
 #endif
 
+// Command ids already run, so a command that arrives twice (pushed and polled) runs once.
+#ifndef NEXHUB_IOT_RECENT_COMMANDS
+#define NEXHUB_IOT_RECENT_COMMANDS 12
+#endif
+
+// Readings kept while the server cannot be reached (numbers and on/off values only).
+#ifndef NEXHUB_IOT_HISTORY_SIZE
+  #if defined(ARDUINO_UNOR4_WIFI)
+    #define NEXHUB_IOT_HISTORY_SIZE 6
+  #else
+    #define NEXHUB_IOT_HISTORY_SIZE 24
+  #endif
+#endif
+
+#if NEXHUB_IOT_MAX_CHANNELS > 32
+  #error "NEXHUB_IOT_MAX_CHANNELS can be at most 32."
+#endif
+#if NEXHUB_IOT_HISTORY_SIZE > 255
+  #error "NEXHUB_IOT_HISTORY_SIZE can be at most 255."
+#endif
+
+// ---------------------------------------------------------------------------
+// Instant commands over MQTT ("push"). Built in when PubSubClient (>= 2.8) is
+// available: add  #include <PubSubClient.h>  ABOVE  #include <NexHubIoT.h>  in
+// the sketch (the Arduino IDE needs that line to find the library). ESP32 and
+// Pico W only: an ESP8266 cannot hold two TLS connections at once.
+// Define NEXHUB_IOT_DISABLE_PUSH to leave it out.
+// ---------------------------------------------------------------------------
+#ifndef NEXHUB_IOT_HAS_PUSH
+  #if !defined(NEXHUB_IOT_DISABLE_PUSH) && (defined(ESP32) || defined(ARDUINO_ARCH_RP2040)) && defined(__has_include)
+    #if __has_include(<PubSubClient.h>)
+      #define NEXHUB_IOT_HAS_PUSH 1
+    #endif
+  #endif
+#endif
+#ifndef NEXHUB_IOT_HAS_PUSH
+  #define NEXHUB_IOT_HAS_PUSH 0
+#endif
+#if NEXHUB_IOT_HAS_PUSH
+  #include <PubSubClient.h>
+#endif
+
+// ---------------------------------------------------------------------------
+// Setup page: a board without saved Wi-Fi (or a token) opens its own Wi-Fi
+// network with a small web page to enter them, so a board can be moved to a
+// new network without reflashing. ESP32, ESP8266 and Pico W.
+// ---------------------------------------------------------------------------
+#if (defined(ESP32) || defined(ESP8266) || defined(ARDUINO_ARCH_RP2040)) && !defined(NEXHUB_IOT_DISABLE_SETUP)
+  #define NEXHUB_IOT_HAS_SETUP 1
+#else
+  #define NEXHUB_IOT_HAS_SETUP 0
+#endif
+
+#if NEXHUB_IOT_HAS_SETUP
+  #include <DNSServer.h>
+  #if defined(ESP8266)
+    #include <ESP8266WebServer.h>
+    using NexHubIoTWebServer = ESP8266WebServer;
+  #else
+    #include <WebServer.h>
+    using NexHubIoTWebServer = WebServer;
+  #endif
+#endif
+
 class NexHubIoT {
 public:
   using ToggleHandler     = std::function<void(bool)>;
@@ -51,7 +127,11 @@ public:
   using TextHandler       = std::function<void(const String&)>;
   using WiFiChangeHandler = std::function<void(bool)>;
 
-  explicit NexHubIoT(const char* deviceToken, const char* endpoint = NEXHUB_IOT_DEFAULT_ENDPOINT);
+  // deviceToken may be empty when the token is typed on the setup page (beginWithSetup).
+  explicit NexHubIoT(const char* deviceToken = "", const char* endpoint = NEXHUB_IOT_DEFAULT_ENDPOINT);
+  ~NexHubIoT();
+  NexHubIoT(const NexHubIoT&) = delete;
+  NexHubIoT& operator=(const NexHubIoT&) = delete;
 
   // Wi-Fi helper (non-blocking auto-reconnect & heartbeat LED run inside loop()).
   bool connectWiFi(const char* ssid, const char* password, uint32_t timeoutMs = 15000);
@@ -64,10 +144,13 @@ public:
   void setFirmwareVersion(const char* version);
   void setSyncInterval(uint32_t intervalMs);
   void setDebug(bool enabled);
+  // Send Wi-Fi signal, MAC and local IP with each sync (default on). The MAC lets a
+  // RoomHub kost bypass this board on its MikroTik hotspot login page.
+  void setReportNetwork(bool enabled);
 
   // TLS. By default every connection is checked against the bundled root
   // certificates (Google Trust Services, Let's Encrypt, SSL.com), so a board
-  // only talks to the real NexHub server.
+  // only talks to the real server.
   //   setCACert(pem)       trust these PEM roots instead (e.g. your own server).
   //   setInsecureTLS(true) switch the check off. Only for local testing: anyone
   //                        on the network path could then read the device token.
@@ -76,7 +159,7 @@ public:
   // Certificate checks need the real date. The library syncs it over NTP before
   // the first connection; change the servers here if NTP is blocked.
   void setTimeServers(const char* primary, const char* secondary = nullptr);
-  // After start-up, apply the switch/slider/text values last set from NexHub
+  // After start-up, apply the switch/slider/text values last set from the server
   // once (so a pump comes back on after a power cut). Default: on.
   void setRestoreDesiredState(bool enabled);
   static const char* defaultRootCA();
@@ -95,7 +178,23 @@ public:
   void sendEvery(uint32_t intervalMs, const char* key, bool value);
   void sendEvery(uint32_t intervalMs, const char* key, const char* value);
 
-  // Control callbacks (invoked automatically when commands arrive from NexHub)
+  // Important changes (gas detected, door forced, tank empty): set the value and
+  // sync straight away instead of waiting for the next interval. At most one
+  // early sync every 2 seconds.
+  void sendNow();
+  void event(const char* key, float value);
+  void event(const char* key, bool value);
+  void event(const char* key, const char* value);
+
+  // Offline history: while the server cannot be reached the library keeps a
+  // timestamped copy of the number and on/off values every `intervalMs`
+  // (default 60 s, 0 = off) and uploads it once the server is back, if the
+  // server supports it. Up to NEXHUB_IOT_HISTORY_SIZE copies; the oldest go first.
+  void setHistoryInterval(uint32_t intervalMs);
+  uint8_t historyCount() const { return _historyCount; }
+
+  // Control callbacks (invoked automatically when commands arrive from the server).
+  // onToggle also accepts "ON"/"OFF", "true"/"false" and 1/0 from servers that send text.
   void onToggle(const char* key, ToggleHandler handler);
   void onTrigger(const char* key, TriggerHandler handler);
   void onSlider(const char* key, SliderHandler handler);
@@ -110,18 +209,43 @@ public:
   // Lightweight verified TLS connection check (GET /api/v1/iot/ping/, no state mutation)
   bool ping(uint32_t* latencyMs = nullptr);
 
+  // Instant commands over MQTT (see NEXHUB_IOT_HAS_PUSH). Used automatically when
+  // the server offers it; setPushEnabled(false) keeps the board on polling only.
+  void setPushEnabled(bool enabled);
+  bool pushConnected();
+
+#if NEXHUB_IOT_HAS_SETUP
+  // Start Wi-Fi from saved settings, or open the setup page when there are none.
+  // apPassword (8+ characters) protects the setup network. Returns true when
+  // Wi-Fi is connected; otherwise keep calling loop(), which runs the page.
+  bool beginWithSetup(const char* apName, const char* apPassword, uint32_t connectTimeoutMs = 20000);
+  // Open the setup page now (for example from a button in your sketch).
+  void startSetup();
+  bool setupActive() const { return _setupActive; }
+  // Hold this pin at start-up (LOW when activeLow) to open the setup page.
+  void setSetupButton(int8_t pin, bool activeLow = true);
+  // Open the setup page by itself when Wi-Fi has been down this long (default 10 min, 0 = never).
+  void setSetupFallback(uint32_t afterMs);
+  // Erase the Wi-Fi and token saved by the setup page.
+  void forgetSettings();
+#endif
+
   // Diagnostics
   bool isConnected() const;
   int32_t wifiRSSI() const;
+  String macAddress() const;
   int lastHttpStatus() const { return _lastHttpStatus; }
   // Human-readable reason for the last failed sync ("" after a successful one).
   const String& lastError() const { return _lastError; }
   bool timeIsSet() const;
   uint32_t effectiveSyncIntervalMs() const { return _syncIntervalMs; }
+  // "events", "history" or "push", as announced by the server on the last sync.
+  bool serverSupports(const char* feature) const;
 
 private:
   enum class ValueKind : uint8_t { NONE, NUMBER, BOOL, TEXT };
   enum class HandlerKind : uint8_t { TOGGLE, TRIGGER, SLIDER, TEXT };
+  enum : uint8_t { FEATURE_EVENTS = 1, FEATURE_HISTORY = 2, FEATURE_PUSH = 4 };
 
   struct StateSlot {
     String key;
@@ -147,6 +271,15 @@ private:
     String error;
   };
 
+  // One offline snapshot: values of the state slots marked in `present`.
+  struct HistoryEntry {
+    uint32_t t = 0;          // Unix seconds
+    uint32_t present = 0;    // bit i: slot i has a value
+    uint32_t isBool = 0;     // bit i: slot i is on/off (value in boolBits)
+    uint32_t boolBits = 0;
+    float values[NEXHUB_IOT_MAX_CHANNELS];
+  };
+
   String _token;
   String _endpoint;
   String _fwVersion = "1.0.0";
@@ -159,11 +292,13 @@ private:
   bool _desiredRestored = false;
   bool _timeRequested = false;
   bool _insecureWarned = false;
+  bool _reportNetwork = true;
   const char* _ntpPrimary = "pool.ntp.org";
   const char* _ntpSecondary = "time.google.com";
   String _lastError;
 #if defined(ESP8266) || defined(ARDUINO_ARCH_RP2040)
-  BearSSL::X509List* _trustAnchors = nullptr;  // parsed once, kept for every sync
+  BearSSL::X509List* _trustAnchors = nullptr;  // parsed once, shared by every TLS connection
+  BearSSL::X509List* _trustAnchorList();
 #endif
 
   uint32_t _syncIntervalMs = 5000;
@@ -179,6 +314,14 @@ private:
   uint8_t  _consecutiveFailures = 0;
   int      _lastHttpStatus = 0;
 
+  // Server capabilities learnt from the last successful sync (PROTOCOL.md §2.2).
+  uint8_t  _features = 0;
+  uint16_t _maxBody = 4096;
+  bool     _bootSyncDone = false;
+  bool     _eventPending = false;
+  bool     _ackSyncPending = false;
+  bool     _serverReachable = false;
+
   StateSlot   _state[NEXHUB_IOT_MAX_CHANNELS];
   uint8_t     _stateCount = 0;
 
@@ -188,16 +331,97 @@ private:
   PendingAck  _acks[NEXHUB_IOT_MAX_ACKS];
   uint8_t     _ackCount = 0;
 
+  String      _recentCommands[NEXHUB_IOT_RECENT_COMMANDS];
+  uint8_t     _recentCommandNext = 0;
+
+  HistoryEntry _history[NEXHUB_IOT_HISTORY_SIZE];
+  uint8_t      _historyHead = 0;   // index of the oldest entry
+  uint8_t      _historyCount = 0;
+  uint8_t      _historyBatch = 20; // halved after HTTP 413
+  uint32_t     _historyIntervalMs = 60000;
+  uint32_t     _lastSnapshotMs = 0;
+
+  bool _pushEnabled = true;
+#if NEXHUB_IOT_HAS_PUSH
+  #if defined(ESP32)
+  WiFiClientSecure _pushTls;
+  #else
+  BearSSL::WiFiClientSecure _pushTls;
+  #endif
+  PubSubClient _mqtt;
+  String   _pushHost;
+  uint16_t _pushPort = 0;
+  String   _pushUser;
+  String   _pushTopic;
+  String   _pushStatusTopic;
+  uint16_t _pushKeepAlive = 60;
+  bool     _pushConfigured = false;
+  uint32_t _pushLastAttemptMs = 0;
+  uint32_t _pushBackoffMs = 5000;
+  static NexHubIoT* _pushInstance;
+  static void _pushCallback(char* topic, uint8_t* payload, unsigned int length);
+  void _configurePush(JsonObjectConst mqtt);
+  void _pushLoop(uint32_t now);
+  void _pushDisconnect();
+  void _pushStop();
+#endif
+
+#if NEXHUB_IOT_HAS_SETUP
+  struct SavedSettings {
+    uint32_t magic = 0;
+    char ssid[33] = {0};
+    char pass[65] = {0};
+    char token[97] = {0};
+    uint32_t checksum = 0;
+  };
+  NexHubIoTWebServer* _web = nullptr;
+  DNSServer* _dns = nullptr;
+  bool     _setupActive = false;
+  bool     _setupConfigured = false;  // beginWithSetup() was used
+  bool     _setupRequired = false;    // nothing saved: keep the page open until saved
+  String   _apName;
+  String   _apPassword;
+  String   _scanOptions;              // <option> list of nearby networks
+  uint32_t _setupStartedMs = 0;
+  uint32_t _setupFallbackMs = 600000;
+  uint32_t _setupTimeoutMs = 600000;
+  int8_t   _setupPin = -1;
+  bool     _setupPinActiveLow = true;
+  bool     _setupSaved = false;
+  uint32_t _setupSavedAtMs = 0;
+  bool     _loadSettings(SavedSettings& out);
+  bool     _storeSettings(const SavedSettings& in);
+  static uint32_t _settingsChecksum(const SavedSettings& s);
+  void     _openSetup(bool required);
+  void     _closeSetup();
+  void     _setupLoop(uint32_t now);
+  void     _handleSetupPage();
+  void     _handleSetupSave();
+  void     _handleSetupRedirect();
+#endif
+
   StateSlot* _findOrCreateState(const char* key);
   void _queueAck(const String& id, bool ok, const String& error = "");
+  bool _alreadyRan(const String& id) const;
+  void _rememberCommand(const String& id);
   void _dispatchCommand(const String& id, const String& channel, JsonVariantConst val);
+  void _dispatchCommands(JsonArrayConst cmds);
   void _applyDesiredState(JsonObjectConst desired);
+  void _readServerInfo(JsonObjectConst data);
+  bool _sync(const char* reason);
+  void _snapshotHistory(uint32_t now);
+  uint8_t _addHistory(JsonDocument& doc, size_t budget);
+  void _dropHistory(uint8_t count);
+  void _addNetwork(JsonDocument& doc) const;
   bool _ensureTime();
   String _pingUrl() const;
+  String _clientHeader() const;
   void _updateStatusLed(uint32_t now, bool connected);
   bool _httpRequest(const char* method, const String& url, const String& body, String& responseOut);
   bool _postJson(const String& body, String& responseOut);
   void _log(const String& msg) const;
+
+  static bool _asBool(JsonVariantConst val);
 };
 
 #endif // NEXHUB_IOT_H
