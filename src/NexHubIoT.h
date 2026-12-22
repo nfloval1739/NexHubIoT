@@ -4,9 +4,10 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <functional>
+#include <type_traits>
 #include <time.h>
 
-#define NEXHUB_IOT_VERSION "1.3.1"
+#define NEXHUB_IOT_VERSION "1.3.2"
 
 #if defined(ESP32)
   #include <WiFi.h>
@@ -51,13 +52,15 @@
 #define NEXHUB_IOT_MAX_HANDLERS 16
 #endif
 
+// A server sends up to 20 commands per reply (PROTOCOL.md), so keep room for all of them.
 #ifndef NEXHUB_IOT_MAX_ACKS
-#define NEXHUB_IOT_MAX_ACKS 16
+#define NEXHUB_IOT_MAX_ACKS 20
 #endif
 
-// Command ids already run, so a command that arrives twice (pushed and polled) runs once.
+// Command ids already run, so a command that arrives twice (pushed and polled, or
+// sent again because the first reply got lost) runs once.
 #ifndef NEXHUB_IOT_RECENT_COMMANDS
-#define NEXHUB_IOT_RECENT_COMMANDS 12
+#define NEXHUB_IOT_RECENT_COMMANDS 24
 #endif
 
 // Readings kept while the server cannot be reached (numbers and on/off values only).
@@ -108,6 +111,15 @@
   #define NEXHUB_IOT_HAS_SETUP 0
 #endif
 
+// Raspberry Pi Pico W / Pico 2 W: ask the radio itself about the link. The core's
+// WiFi.status() keeps saying "connected" after the router has gone (the board still
+// has its IP address) and while the board runs its own setup network.
+#if defined(ARDUINO_ARCH_RP2040) && defined(PICO_CYW43_SUPPORTED)
+  #define NEXHUB_IOT_PICO_RADIO 1
+#else
+  #define NEXHUB_IOT_PICO_RADIO 0
+#endif
+
 #if NEXHUB_IOT_HAS_SETUP
   #include <DNSServer.h>
   #if defined(ESP8266)
@@ -137,7 +149,8 @@ public:
   bool connectWiFi(const char* ssid, const char* password, uint32_t timeoutMs = 15000);
   void setWiFiReconnectInterval(uint32_t intervalMs);
   void onWiFiChange(WiFiChangeHandler handler);
-  // Optional non-blocking heartbeat LED: double-blinks when Wi-Fi is connected, OFF when disconnected (-1 disables).
+  // Optional non-blocking heartbeat LED: double-blinks when Wi-Fi is connected, blinks
+  // quickly while the setup page is open, OFF when disconnected (-1 disables).
   void setStatusLed(int8_t pin, bool activeHigh = true);
 
   // Configuration
@@ -145,7 +158,7 @@ public:
   void setSyncInterval(uint32_t intervalMs);
   void setDebug(bool enabled);
   // Send Wi-Fi signal, MAC and local IP with each sync (default on). The MAC lets a
-  // RoomHub kost bypass this board on its MikroTik hotspot login page.
+  // RoomHub kos bypass this board on its MikroTik hotspot login page.
   void setReportNetwork(bool enabled);
 
   // TLS. By default every connection is checked against the bundled root
@@ -164,27 +177,38 @@ public:
   void setRestoreDesiredState(bool enabled);
   static const char* defaultRootCA();
 
-  // Sensor setters (buffered and flushed on the next sync)
-  void set(const char* key, float value);
-  void set(const char* key, double value);
-  void set(const char* key, int value);
-  void set(const char* key, long value);
+  // Any number type (int, uint32_t, float, double, enum…), but not bool.
+  template <typename T>
+  using IfNumber = typename std::enable_if<
+    (std::is_arithmetic<T>::value || std::is_enum<T>::value) && !std::is_same<T, bool>::value, int>::type;
+
+  // Sensor setters (buffered and flushed on the next sync). A number that is not
+  // finite (NAN from a failed sensor read) is sent as "no reading this time".
+  // Texts are cut to 160 characters.
+  template <typename T, IfNumber<T> = 0>
+  void set(const char* key, T value) { _setNumber(key, static_cast<double>(value)); }
   void set(const char* key, bool value);
   void set(const char* key, const char* value);
-  void set(const char* key, const String& value);
+  void set(const char* key, const String& value) { set(key, value.c_str()); }
+  void set(const char* key, const __FlashStringHelper* value) { set(key, String(value)); }
 
   // Convenience rate-limited sensor helper for loop()
-  void sendEvery(uint32_t intervalMs, const char* key, float value);
-  void sendEvery(uint32_t intervalMs, const char* key, bool value);
-  void sendEvery(uint32_t intervalMs, const char* key, const char* value);
+  template <typename T, IfNumber<T> = 0>
+  void sendEvery(uint32_t intervalMs, const char* key, T value) { if (_stampDue(intervalMs, key)) set(key, value); }
+  void sendEvery(uint32_t intervalMs, const char* key, bool value) { if (_stampDue(intervalMs, key)) set(key, value); }
+  void sendEvery(uint32_t intervalMs, const char* key, const char* value) { if (_stampDue(intervalMs, key)) set(key, value); }
+  void sendEvery(uint32_t intervalMs, const char* key, const String& value) { if (_stampDue(intervalMs, key)) set(key, value); }
 
   // Important changes (gas detected, door forced, tank empty): set the value and
-  // sync straight away instead of waiting for the next interval. At most one
-  // early sync every 2 seconds.
+  // sync straight away instead of waiting for the next interval. Up to 5 early
+  // syncs 2 seconds apart, then one every 5 seconds, so an alarm that calls
+  // event() on every loop() is not blocked by the server's rate limit.
   void sendNow();
-  void event(const char* key, float value);
-  void event(const char* key, bool value);
-  void event(const char* key, const char* value);
+  template <typename T, IfNumber<T> = 0>
+  void event(const char* key, T value) { set(key, value); sendNow(); }
+  void event(const char* key, bool value) { set(key, value); sendNow(); }
+  void event(const char* key, const char* value) { set(key, value); sendNow(); }
+  void event(const char* key, const String& value) { set(key, value); sendNow(); }
 
   // Offline history: while the server cannot be reached the library keeps a
   // timestamped copy of the number and on/off values every `intervalMs`
@@ -205,7 +229,9 @@ public:
   // Main scheduler — call frequently inside Arduino loop()
   void loop();
 
-  // Trigger an immediate HTTPS sync round-trip
+  // Trigger an immediate HTTPS sync round-trip. Inside a control callback it is
+  // postponed until the callback has finished (the result is sent about a second
+  // later anyway) and returns false.
   bool syncNow();
 
   // Lightweight verified TLS connection check (GET /api/v1/iot/ping/, no state mutation)
@@ -224,11 +250,14 @@ public:
   // network on purpose (not recommended). Returns true when Wi-Fi is connected;
   // otherwise keep calling loop(), which runs the page.
   bool beginWithSetup(const char* apName, const char* apPassword, uint32_t connectTimeoutMs = 20000);
-  // Open the setup page now (for example from a button in your sketch).
+  // Open the setup page now. It closes by itself after 5 minutes without use.
   void startSetup();
   bool setupActive() const { return _setupActive; }
-  // Hold this pin at start-up (LOW when activeLow) to open the setup page.
-  void setSetupButton(int8_t pin, bool activeLow = true);
+  // Hold this button for holdMs WHILE THE BOARD IS RUNNING to open the setup page
+  // (LOW when activeLow). The BOOT/FLASH button (GPIO 0) of an ESP32/ESP8266 is
+  // fine, but do not hold it during power-up or reset: that starts the chip's
+  // flashing mode and the sketch does not run.
+  void setSetupButton(int8_t pin, bool activeLow = true, uint32_t holdMs = 3000);
   // Open the setup page by itself when Wi-Fi has been down this long (default 10 min, 0 = never).
   void setSetupFallback(uint32_t afterMs);
   // Erase the Wi-Fi and token saved by the setup page (the board goes back to
@@ -252,6 +281,7 @@ private:
   enum class ValueKind : uint8_t { NONE, NUMBER, BOOL, TEXT };
   enum class HandlerKind : uint8_t { TOGGLE, TRIGGER, SLIDER, TEXT };
   enum : uint8_t { FEATURE_EVENTS = 1, FEATURE_HISTORY = 2, FEATURE_PUSH = 4 };
+  enum : uint8_t { WARN_CHANNELS = 1, WARN_HANDLERS = 2, WARN_KEY = 4 };
 
   struct StateSlot {
     String key;
@@ -298,6 +328,7 @@ private:
   bool _restoreDesired = true;
   bool _desiredRestored = false;
   bool _timeRequested = false;
+  uint32_t _timeRequestedMs = 0;
   bool _insecureWarned = false;
   bool _reportNetwork = true;
   const char* _ntpPrimary = "pool.ntp.org";
@@ -316,6 +347,12 @@ private:
   bool     _wifiStateKnown = false;
   bool     _wasWifiConnected = false;
   WiFiChangeHandler _wifiChangeCb;
+#if NEXHUB_IOT_PICO_RADIO
+  bool     _wifiScanning = false;     // looking for the saved network before a (blocking) join
+  uint32_t _wifiScanStartedMs = 0;
+  uint8_t  _wifiScanMisses = 0;
+  uint8_t  _wifiJoinFailures = 0;
+#endif
   int8_t   _statusLedPin = -1;
   bool     _statusLedActiveHigh = true;
   uint8_t  _consecutiveFailures = 0;  // capped at 255
@@ -331,6 +368,10 @@ private:
   bool     _eventPending = false;
   bool     _ackSyncPending = false;
   bool     _serverReachable = false;
+  bool     _dispatching = false;      // a control callback is running
+  uint8_t  _eventTokens = 5;          // early syncs left before they are spaced out
+  uint32_t _eventTokenMs = 0;
+  uint8_t  _warned = 0;               // WARN_* messages already printed
 
   StateSlot   _state[NEXHUB_IOT_MAX_CHANNELS];
   uint8_t     _stateCount = 0;
@@ -368,12 +409,16 @@ private:
   bool     _pushConfigured = false;
   uint32_t _pushLastAttemptMs = 0;
   uint32_t _pushBackoffMs = 5000;
+  bool     _pushUp = false;
+  bool     _pushWasUp = false;        // connected at least once with this configuration
+  uint32_t _pushUpSinceMs = 0;
   static NexHubIoT* _pushInstance;
   static void _pushCallback(char* topic, uint8_t* payload, unsigned int length);
   void _configurePush(JsonObjectConst mqtt);
   void _pushLoop(uint32_t now);
   void _pushDisconnect();
   void _pushStop();
+  void _pushFailed(uint32_t now);
 #endif
 
 #if NEXHUB_IOT_HAS_SETUP
@@ -388,22 +433,31 @@ private:
   DNSServer* _dns = nullptr;
   bool     _setupActive = false;
   bool     _setupConfigured = false;  // beginWithSetup() was used
-  bool     _setupRequired = false;    // nothing saved: keep the page open until saved
+  // Why the page is open: REQUIRED (nothing saved yet: stays open), MANUAL (button or
+  // startSetup()) or FALLBACK (saved Wi-Fi unreachable: closes when it comes back).
+  enum class SetupMode : uint8_t { REQUIRED, MANUAL, FALLBACK };
+  SetupMode _setupMode = SetupMode::REQUIRED;
+  String   _setupError;               // shown on the page after a failed attempt to join
   String   _apName;
   String   _apPassword;
   String   _scanOptions;              // <option> list of nearby networks
   uint32_t _setupStartedMs = 0;
+  uint32_t _setupActivityMs = 0;      // last time somebody used the page
   uint32_t _setupFallbackMs = 600000;
-  uint32_t _setupTimeoutMs = 600000;
   int8_t   _setupPin = -1;
   bool     _setupPinActiveLow = true;
+  uint32_t _setupHoldMs = 3000;
+  uint32_t _setupPressedMs = 0;
   bool     _setupSaved = false;
   uint32_t _setupSavedAtMs = 0;
   bool     _setupPasswordWarned = false;
   bool     _loadSettings(SavedSettings& out);
   bool     _storeSettings(const SavedSettings& in);
   static uint32_t _settingsChecksum(const SavedSettings& s);
-  void     _openSetup(bool required);
+  bool     _setupButtonDown() const;
+  void     _checkSetupButton(uint32_t now);
+  void     _openSetup(SetupMode mode);
+  void     _finishSetup();
   void     _closeSetup();
   void     _setupLoop(uint32_t now);
   void     _handleSetupPage();
@@ -412,6 +466,10 @@ private:
 #endif
 
   StateSlot* _findOrCreateState(const char* key);
+  void _setNumber(const char* key, double value);
+  bool _stampDue(uint32_t intervalMs, const char* key);
+  void _addHandler(const char* key, const HandlerSlot& handler);
+  void _warnOnce(uint8_t flag, const String& msg);
   void _queueAck(const String& id, bool ok, const String& error = "");
   bool _alreadyRan(const String& id) const;
   void _rememberCommand(const String& id);
@@ -420,6 +478,13 @@ private:
   void _applyDesiredState(JsonObjectConst desired);
   void _readServerInfo(JsonObjectConst data);
   bool _sync(const char* reason);
+  bool _runSync();
+  uint32_t _syncWaitMs() const;
+  bool _earlySyncDue(uint32_t now, uint32_t sinceLast);
+  void _useToken(const String& token);
+  void _retrySoon();
+  void _startWiFi();
+  void _reconnectWiFi(uint32_t now, uint32_t retryEvery);
   void _noteFailure();
   void _readErrorBody(const String& body);
   uint32_t _unixTime() const;  // real Unix seconds, or 0 when the date is unknown
@@ -427,6 +492,8 @@ private:
   uint8_t _addHistory(JsonDocument& doc, size_t budget);
   void _dropHistory(uint8_t count);
   void _addNetwork(JsonDocument& doc) const;
+  void _startNtp(uint32_t now);
+  bool _clockReady(uint32_t now);
   bool _ensureTime();
   String _pingUrl() const;
   String _clientHeader() const;

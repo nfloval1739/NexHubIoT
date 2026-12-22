@@ -1,8 +1,8 @@
 // RoomHub water tank + pump controller (ESP32, ESP8266, Pico W, UNO R4 WiFi).
 //
 // Reads water level, obeys remote pump commands from RoomHub, pushes instant
-// alerts on low water or full tank, and ALWAYS stops the pump locally before
-// the tank overflows — even when the internet is down.
+// alerts on low water or full tank, and stops the pump locally before the tank
+// overflows, or when the level sensor stops answering — even when the internet is down.
 #include <NexHubIoT.h>
 
 const int TRIG_PIN = 5;
@@ -18,6 +18,7 @@ NexHubIoT hub("rh_iot_REPLACE_WITH_YOUR_DEVICE_KEY", NEXHUB_IOT_ROOMHUB_ENDPOINT
 
 bool pumpRunning = false;
 bool lowAlertSent = false;
+uint8_t failedReadings = 0;
 uint32_t lastMeasureMs = 0;
 
 void setPump(bool on) {
@@ -49,16 +50,16 @@ void setup() {
   pinMode(PUMP_PIN, OUTPUT);
   setPump(false);
 
-  hub.setFirmwareVersion("1.3.0");
+  hub.setFirmwareVersion("1.0.0");
   hub.setDebug(true);
-  hub.connectWiFi("YOUR_KOST_WIFI", "YOUR_WIFI_PASSWORD");
+  hub.connectWiFi("YOUR_KOS_WIFI", "YOUR_WIFI_PASSWORD");
 
   hub.onToggle("pump_on", [](bool on) {
     // Local safety beats any remote command if the tank is already full.
     float pct = readWaterLevelPct();
     if (on && pct >= OVERFLOW_PCT) {
       Serial.println("Refusing pump ON: tank is full.");
-      setPump(false);
+      setPump(false);  // RoomHub shows this value, not the refused one
       return;
     }
     setPump(on);
@@ -70,7 +71,16 @@ void loop() {
   if (lastMeasureMs == 0 || (now - lastMeasureMs) >= 5000) {
     lastMeasureMs = now;
     float pct = readWaterLevelPct();
-    if (pct >= 0.0f) {
+    if (pct < 0.0f) {
+      // Without a level nobody notices a full tank: stop after 30 s without a reading.
+      if (failedReadings < 6) failedReadings++;
+      if (failedReadings == 6 && pumpRunning) {
+        Serial.println("Level sensor does not answer: stopping pump.");
+        setPump(false);
+        hub.sendNow();
+      }
+    } else {
+      failedReadings = 0;
       hub.set("water_level_pct", pct);
 
       // Local overflow protection runs even without Wi-Fi.

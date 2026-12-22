@@ -3,6 +3,8 @@
 // once a server that lists "history" answers again.
 #include "NexHubIoT.h"
 
+#include <math.h>
+
 void NexHubIoT::setHistoryInterval(uint32_t intervalMs) {
   _historyIntervalMs = (intervalMs > 0 && intervalMs < 10000) ? 10000 : intervalMs;
 }
@@ -18,8 +20,10 @@ void NexHubIoT::_snapshotHistory(uint32_t now) {
   for (uint8_t i = 0; i < _stateCount; i++) {
     const StateSlot& s = _state[i];
     if (s.kind == ValueKind::NUMBER) {
+      float value = static_cast<float>(s.numVal);
+      if (!isfinite(value)) continue;  // no reading this time
       entry.present |= (1UL << i);
-      entry.values[i] = static_cast<float>(s.numVal);
+      entry.values[i] = value;
     } else if (s.kind == ValueKind::BOOL) {
       entry.present |= (1UL << i);
       entry.isBool |= (1UL << i);

@@ -10,7 +10,7 @@ The protocol is one HTTPS request that a board repeats: it sends its current val
 * Every request carries the device token:
   * `Authorization: Bearer <token>` (preferred), or
   * `X-Device-Token: <token>`. RoomHub also accepts its older `X-Device-Key: <token>` header.
-* Optional `X-NexHub-Client: NexHubIoT-Arduino/1.3.0 (esp32)` identifies the library and board for diagnostics. Servers must not depend on it.
+* Optional `X-NexHub-Client: NexHubIoT-Arduino/1.3.2 (esp32)` identifies the library and board for diagnostics. Servers must accept requests without it; they may use the version to avoid a known fault of an old library version.
 * Request and response bodies are UTF-8 JSON.
 
 ## 2. `POST /api/v1/iot/sync/`
@@ -73,9 +73,10 @@ HTTP 200:
 
 ### 2.3 Command rules
 
-* A board runs each command `id` **at most once**, even if it arrives twice (once pushed over MQTT and once in a sync response). It keeps the last few ids it ran and acknowledges duplicates without running them again.
+* A board runs each command `id` **at most once**, even if it arrives twice (once pushed over MQTT and once in a sync response, or sent again as described below). It remembers an id *before* running the command, keeps at least the last 20 ids, and acknowledges duplicates without running them again.
+* A reply can get lost on the way to the board. A server may therefore send a command again while it is neither acknowledged nor expired. It must not do so after the board reports `reason: "boot"` (the board no longer knows which commands it ran; `desired` brings its switches back), and a `stateful` command only while it is the newest one for its channel.
 * A board acknowledges every command it receives in the `acks` of its next request, `ok: false` with an `error` when it has no handler for the channel.
-* After running a `stateful` command, the board reports the new value in `state`.
+* After running a `stateful` command, the board reports the new value in `state`. A board that refuses it (the tank is already full) reports the real value.
 * Servers expire commands nobody picked up: a `trigger` quickly (seconds), because opening a gate a minute late is worse than not opening it; a `stateful` one later. A newer `stateful` command for the same channel replaces older ones that were not yet delivered.
 
 ### 2.4 Errors
@@ -94,7 +95,9 @@ Errors use HTTP status codes and this body:
 | 429 | `rate_limited` | Wait at least `retry_after_ms`. |
 | 5xx | — | Retry with back-off. |
 
-Boards back off after failures (the library doubles the interval up to 60 s).
+Boards back off after failures: the library doubles the interval up to 60 s, but never retries faster than the normal interval. An event or a command result that could not be sent is tried again a little sooner (after 5, 10, 20… s). HTTP 429 is not a failure in this sense: the board waits `retry_after_ms`, or the normal interval if that is longer.
+
+A board that has many events to report spaces them out: the library sends up to five early syncs 2 s apart, then one every 5 s, which stays within a limit of 20 requests a minute.
 
 ## 3. `GET /api/v1/iot/ping/`
 

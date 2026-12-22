@@ -20,6 +20,16 @@ jobs:
       - name: Run unit & manifest consistency tests
         run: python3 -m unittest discover -s tests -v
 
+  board-simulation:
+    name: Library behaviour on simulated boards
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run every scenario as ESP32, ESP8266, Pico W and UNO R4 WiFi
+        run: tests/host/run.sh
+        env:
+          EXTRA: -fsanitize=address,undefined -fno-sanitize-recover=undefined
+
   build-firmware:
     name: Build (${{ matrix.name }})
     runs-on: ubuntu-latest
@@ -39,6 +49,12 @@ jobs:
             example: examples/RoomHubGate/RoomHubGate.ino
             extra_opts: "board_build.partitions = huge_app.csv"
             extra_deps: "knolleary/PubSubClient@^2.8"
+          - name: ESP32 core 2.x + MQTT Push (Gate)
+            platform: espressif32@6.13.0
+            board: esp32dev
+            example: examples/RoomHubGate/RoomHubGate.ino
+            extra_opts: "board_build.partitions = huge_app.csv"
+            extra_deps: "knolleary/PubSubClient@^2.8"
           - name: ESP32 (SetupPortal)
             platform: espressif32
             board: esp32dev
@@ -50,6 +66,12 @@ jobs:
             board: d1_mini
             example: examples/RoomHubSetupPortal/RoomHubSetupPortal.ino
             extra_opts: ""
+            extra_deps: ""
+          - name: Pico W (SetupPortal)
+            platform: https://github.com/maxgerhardt/platform-raspberrypi.git
+            board: rpipicow
+            example: examples/RoomHubSetupPortal/RoomHubSetupPortal.ino
+            extra_opts: "board_build.core = earlephilhower"
             extra_deps: ""
           - name: Pico W + MQTT Push (Gate)
             platform: https://github.com/maxgerhardt/platform-raspberrypi.git
@@ -71,8 +93,8 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.platformio
-          key: ${{ runner.os }}-pio-${{ matrix.board }}-${{ hashFiles('library.json') }}
-          restore-keys: ${{ runner.os }}-pio-${{ matrix.board }}-
+          key: ${{ runner.os }}-pio-${{ matrix.platform }}-${{ hashFiles('library.json') }}
+          restore-keys: ${{ runner.os }}-pio-${{ matrix.platform }}-
       - name: Install PlatformIO
         run: pip install --quiet platformio
       - name: Compile example

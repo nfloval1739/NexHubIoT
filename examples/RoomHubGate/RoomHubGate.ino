@@ -22,9 +22,9 @@ void setup() {
   digitalWrite(GATE_RELAY_PIN, LOW);
   digitalWrite(LIGHT_RELAY_PIN, LOW);
 
-  hub.setFirmwareVersion("1.3.0");
+  hub.setFirmwareVersion("1.0.0");
   hub.setDebug(true);
-  hub.connectWiFi("YOUR_KOST_WIFI", "YOUR_WIFI_PASSWORD");
+  hub.connectWiFi("YOUR_KOS_WIFI", "YOUR_WIFI_PASSWORD");
 
   // Momentary trigger: opens the gate for GATE_PULSE_MS without blocking loop().
   hub.onTrigger("gate", []() {
