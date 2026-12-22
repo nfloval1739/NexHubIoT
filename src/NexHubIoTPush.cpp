@@ -5,6 +5,12 @@
 
 #if NEXHUB_IOT_HAS_PUSH
 NexHubIoT* NexHubIoT::_pushInstance = nullptr;
+
+// A connection attempt holds up the sketch, so keep it short and, on networks that
+// block the MQTT port, try less and less often. Polling carries on meanwhile.
+static const uint32_t NEXHUB_IOT_PUSH_CONNECT_MS     = 5000;
+static const uint32_t NEXHUB_IOT_PUSH_BACKOFF_MIN_MS = 5000;
+static const uint32_t NEXHUB_IOT_PUSH_BACKOFF_MAX_MS = 600000;
 #endif
 
 void NexHubIoT::setPushEnabled(bool enabled) {
@@ -69,7 +75,8 @@ void NexHubIoT::_configurePush(JsonObjectConst mqtt) {
 
   if (changed) {
     _pushLastAttemptMs = 0;
-    _pushBackoffMs = 5000;
+    _pushBackoffMs = NEXHUB_IOT_PUSH_BACKOFF_MIN_MS;
+    _pushWasUp = false;
   }
 }
 
@@ -78,6 +85,7 @@ void NexHubIoT::_pushDisconnect() {
     _mqtt.disconnect();
   }
   _pushTls.stop();
+  _pushUp = false;
 }
 
 void NexHubIoT::_pushStop() {
@@ -88,6 +96,13 @@ void NexHubIoT::_pushStop() {
   }
 }
 
+// Wait longer before the next attempt; counted from the end of the failed one.
+void NexHubIoT::_pushFailed(uint32_t now) {
+  _pushLastAttemptMs = now ? now : 1;
+  _pushBackoffMs = _pushBackoffMs * 2;
+  if (_pushBackoffMs > NEXHUB_IOT_PUSH_BACKOFF_MAX_MS) _pushBackoffMs = NEXHUB_IOT_PUSH_BACKOFF_MAX_MS;
+}
+
 void NexHubIoT::_pushLoop(uint32_t now) {
   if (!_pushEnabled || !_pushConfigured || !isConnected()) {
     if (_mqtt.connected()) _pushDisconnect();
@@ -96,6 +111,16 @@ void NexHubIoT::_pushLoop(uint32_t now) {
   if (_mqtt.connected()) {
     _mqtt.loop();
     return;
+  }
+  if (_pushUp) {
+    // Just lost. A connection that keeps dropping straight away counts as a failure.
+    _pushUp = false;
+    _log("MQTT push connection lost");
+    if ((now - _pushUpSinceMs) < 60000) {
+      _pushFailed(now);
+    } else {
+      _pushBackoffMs = NEXHUB_IOT_PUSH_BACKOFF_MIN_MS;
+    }
   }
   if (_token.length() == 0) return;
   if (!_insecureTls && !timeIsSet()) return;  // wait until NTP clock is set
@@ -111,6 +136,12 @@ void NexHubIoT::_pushLoop(uint32_t now) {
   } else {
     _pushTls.setCACert(_caCert ? _caCert : defaultRootCA());
   }
+  _pushTls.setHandshakeTimeout(10);  // seconds
+  #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  _pushTls.setConnectionTimeout(NEXHUB_IOT_PUSH_CONNECT_MS);
+  #else
+  _pushTls.setTimeout(NEXHUB_IOT_PUSH_CONNECT_MS / 1000);  // seconds in core 2.x
+  #endif
   uint32_t suffix = esp_random() & 0xFFFF;
 #else
   if (_insecureTls) {
@@ -118,6 +149,7 @@ void NexHubIoT::_pushLoop(uint32_t now) {
   } else {
     _pushTls.setTrustAnchors(_trustAnchorList());
   }
+  _pushTls.setTimeout(NEXHUB_IOT_PUSH_CONNECT_MS);
   uint32_t suffix = static_cast<uint32_t>(micros() & 0xFFFF);
 #endif
 
@@ -143,18 +175,20 @@ void NexHubIoT::_pushLoop(uint32_t now) {
     ok = _mqtt.connect(clientId.c_str(), _pushUser.c_str(), _token.c_str());
   }
 
+  now = millis();
   if (ok) {
-    _pushBackoffMs = 5000;
+    _pushUp = true;
+    _pushUpSinceMs = now;
+    // Commands sent while the connection was down were not pushed: fetch them now.
+    if (_pushWasUp) _ackSyncPending = true;
+    _pushWasUp = true;
     _mqtt.subscribe(_pushTopic.c_str(), 1);
     if (_pushStatusTopic.length() > 0) {
       _mqtt.publish(_pushStatusTopic.c_str(), "online", false);
     }
     _log("MQTT push connected (" + _pushHost + ":" + String(_pushPort) + ")");
   } else {
-    if (_pushBackoffMs < 60000) {
-      _pushBackoffMs = _pushBackoffMs * 2;
-      if (_pushBackoffMs > 60000) _pushBackoffMs = 60000;
-    }
+    _pushFailed(now);
     _log(
       "MQTT push connect failed (rc=" + String(_mqtt.state()) +
       "), retrying in " + String(_pushBackoffMs / 1000) + " s"

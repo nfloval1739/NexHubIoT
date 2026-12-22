@@ -10,12 +10,30 @@
   #include <nvs.h>
   #include <nvs_flash.h>
 #else
+  // ESP8266 and Pico W: the emulated EEPROM is one 4096-byte flash sector that is
+  // always erased as a whole. So read and write all of it (to keep what the sketch
+  // stores there) and use its last 256 bytes. 1.3.0 and 1.3.1 used the first ones.
   #include <EEPROM.h>
-  static const size_t NEXHUB_IOT_EEPROM_SIZE = 256;
+  #ifndef NEXHUB_IOT_EEPROM_OFFSET
+  #define NEXHUB_IOT_EEPROM_OFFSET 3840
+  #endif
+  static const size_t NEXHUB_IOT_EEPROM_SECTOR = 4096;
 #endif
 
 static const uint32_t NEXHUB_IOT_SETTINGS_MAGIC = 0x4E584831UL;  // "NXH1"
 static const uint32_t NEXHUB_IOT_SAVE_FLUSH_MS  = 1500;
+
+// The page closes after this long without use, and after 30 minutes in any case (so
+// a phone that joins by itself cannot keep the board offline). While the saved Wi-Fi
+// is unreachable the ESP32 and ESP8266 look for it in the background, so there the
+// page may stay longer. The Pico W cannot, so its page gives way sooner.
+static const uint32_t NEXHUB_IOT_SETUP_IDLE_MS = 300000;
+#if defined(ARDUINO_ARCH_RP2040)
+static const uint32_t NEXHUB_IOT_SETUP_FALLBACK_IDLE_MS = 120000;
+#else
+static const uint32_t NEXHUB_IOT_SETUP_FALLBACK_IDLE_MS = 600000;
+#endif
+static const uint32_t NEXHUB_IOT_SETUP_MAX_MS = 1800000;
 
 namespace {
 
@@ -57,6 +75,12 @@ uint32_t NexHubIoT::_settingsChecksum(const SavedSettings& s) {
 }
 
 bool NexHubIoT::_loadSettings(SavedSettings& out) {
+  auto valid = [&out]() {
+    out.ssid[sizeof(out.ssid) - 1] = '\0';
+    out.pass[sizeof(out.pass) - 1] = '\0';
+    out.token[sizeof(out.token) - 1] = '\0';
+    return out.magic == NEXHUB_IOT_SETTINGS_MAGIC && out.checksum == _settingsChecksum(out);
+  };
   out = SavedSettings{};
 #if defined(ESP32)
   nvs_handle_t handle = 0;
@@ -64,22 +88,36 @@ bool NexHubIoT::_loadSettings(SavedSettings& out) {
   size_t len = sizeof(out);
   esp_err_t err = nvs_get_blob(handle, "cfg", &out, &len);
   nvs_close(handle);
-  if (err != ESP_OK || len != sizeof(out)) return false;
+  return err == ESP_OK && len == sizeof(out) && valid();
 #else
-  EEPROM.begin(NEXHUB_IOT_EEPROM_SIZE);
-  EEPROM.get(0, out);
-  EEPROM.end();
+  // Our own instance: ending the global EEPROM object would discard the sketch's buffer.
+  EEPROMClass store;
+  store.begin(NEXHUB_IOT_EEPROM_SECTOR);
+  store.get(NEXHUB_IOT_EEPROM_OFFSET, out);
+  bool ok = valid();
+  if (!ok) {
+    store.get(0, out);  // saved by 1.3.0 or 1.3.1
+    ok = valid();
+  }
+  store.end();
+  return ok;
 #endif
-  out.ssid[sizeof(out.ssid) - 1] = '\0';
-  out.pass[sizeof(out.pass) - 1] = '\0';
-  out.token[sizeof(out.token) - 1] = '\0';
-  if (out.magic != NEXHUB_IOT_SETTINGS_MAGIC) return false;
-  if (out.checksum != _settingsChecksum(out)) return false;
-  return true;
 }
 
 bool NexHubIoT::_storeSettings(const SavedSettings& in) {
+#if defined(ESP32)
   SavedSettings copy = in;
+#else
+  SavedSettings copy{};
+  EEPROMClass store;
+  store.begin(NEXHUB_IOT_EEPROM_SECTOR);
+  // Remove the copy an older version left at the start, but only if it is ours.
+  store.get(0, copy);
+  if (copy.magic == NEXHUB_IOT_SETTINGS_MAGIC && copy.checksum == _settingsChecksum(copy)) {
+    store.put(0, SavedSettings{});
+  }
+  copy = in;
+#endif
   copy.magic = NEXHUB_IOT_SETTINGS_MAGIC;
   copy.ssid[sizeof(copy.ssid) - 1] = '\0';
   copy.pass[sizeof(copy.pass) - 1] = '\0';
@@ -93,10 +131,9 @@ bool NexHubIoT::_storeSettings(const SavedSettings& in) {
   nvs_close(handle);
   return err == ESP_OK;
 #else
-  EEPROM.begin(NEXHUB_IOT_EEPROM_SIZE);
-  EEPROM.put(0, copy);
-  bool ok = EEPROM.commit();
-  EEPROM.end();
+  store.put(NEXHUB_IOT_EEPROM_OFFSET, copy);
+  bool ok = store.commit();
+  store.end();
   return ok;
 #endif
 }
@@ -110,21 +147,48 @@ void NexHubIoT::forgetSettings() {
     nvs_close(handle);
   }
 #else
-  SavedSettings blank{};
-  EEPROM.begin(NEXHUB_IOT_EEPROM_SIZE);
-  EEPROM.put(0, blank);
-  EEPROM.commit();
-  EEPROM.end();
+  SavedSettings old;
+  EEPROMClass store;
+  store.begin(NEXHUB_IOT_EEPROM_SECTOR);
+  store.get(0, old);  // a copy left by 1.3.0 or 1.3.1
+  if (old.magic == NEXHUB_IOT_SETTINGS_MAGIC && old.checksum == _settingsChecksum(old)) {
+    store.put(0, SavedSettings{});
+  }
+  store.put(NEXHUB_IOT_EEPROM_OFFSET, SavedSettings{});
+  store.commit();
+  store.end();
 #endif
   _wifiSsid = "";
   _wifiPass = "";
-  _token = _defaultToken;  // the saved token is gone from memory too
+  _useToken(_defaultToken);  // the saved token is gone from memory too
   _log("Saved Wi-Fi and token cleared");
 }
 
-void NexHubIoT::setSetupButton(int8_t pin, bool activeLow) {
+void NexHubIoT::setSetupButton(int8_t pin, bool activeLow, uint32_t holdMs) {
   _setupPin = pin;
   _setupPinActiveLow = activeLow;
+  _setupHoldMs = holdMs;
+  _setupPressedMs = 0;
+  if (_setupPin >= 0) pinMode(_setupPin, _setupPinActiveLow ? INPUT_PULLUP : INPUT);
+}
+
+bool NexHubIoT::_setupButtonDown() const {
+  return _setupPin >= 0 && digitalRead(_setupPin) == (_setupPinActiveLow ? LOW : HIGH);
+}
+
+// Called from loop(): opens the setup page once the button has been held long enough.
+void NexHubIoT::_checkSetupButton(uint32_t now) {
+  if (_setupActive || !_setupButtonDown()) {
+    _setupPressedMs = 0;
+    return;
+  }
+  if (_setupPressedMs == 0) {
+    _setupPressedMs = now ? now : 1;
+  } else if ((now - _setupPressedMs) >= _setupHoldMs) {
+    _setupPressedMs = 0;
+    _log("Setup button held; opening setup page");
+    startSetup();
+  }
 }
 
 void NexHubIoT::setSetupFallback(uint32_t afterMs) {
@@ -137,12 +201,9 @@ bool NexHubIoT::beginWithSetup(const char* apName, const char* apPassword, uint3
   _setupConfigured = true;
   _setupPasswordWarned = false;
 
-  bool buttonHeld = false;
-  if (_setupPin >= 0) {
-    pinMode(_setupPin, _setupPinActiveLow ? INPUT_PULLUP : INPUT);
-    delay(15);
-    buttonHeld = (digitalRead(_setupPin) == (_setupPinActiveLow ? LOW : HIGH));
-  }
+  // Also works at start-up for a button on an ordinary pin (not GPIO 0, see the header).
+  if (_setupPin >= 0) delay(15);
+  bool buttonHeld = _setupButtonDown();
 
   SavedSettings saved;
   bool hasSaved = _loadSettings(saved) && saved.ssid[0] != '\0';
@@ -150,19 +211,19 @@ bool NexHubIoT::beginWithSetup(const char* apName, const char* apPassword, uint3
     _wifiSsid = saved.ssid;
     _wifiPass = saved.pass;
     if (saved.token[0] != '\0') {
-      _token = saved.token;
+      _useToken(saved.token);
     }
-  }
-
-  if (buttonHeld) {
-    _log("Setup button held at start-up; opening setup page");
-    _openSetup(true);
-    return false;
   }
 
   if (!hasSaved || _token.length() == 0) {
     _log("No saved Wi-Fi or device token; opening setup page");
-    _openSetup(true);
+    _openSetup(SetupMode::REQUIRED);
+    return false;
+  }
+
+  if (buttonHeld) {
+    _log("Setup button held at start-up; opening setup page");
+    _openSetup(SetupMode::MANUAL);
     return false;
   }
 
@@ -171,18 +232,18 @@ bool NexHubIoT::beginWithSetup(const char* apName, const char* apPassword, uint3
   }
 
   _log("Saved Wi-Fi unreachable; opening setup page");
-  _openSetup(false);
+  _openSetup(SetupMode::FALLBACK);
   return false;
 }
 
 void NexHubIoT::startSetup() {
   if (_apName.length() == 0) _apName = "NexHub-Setup";
-  _openSetup(false);
+  _openSetup(_wifiSsid.length() == 0 || _token.length() == 0 ? SetupMode::REQUIRED : SetupMode::MANUAL);
 }
 
-void NexHubIoT::_openSetup(bool required) {
+void NexHubIoT::_openSetup(SetupMode mode) {
   if (_setupActive) {
-    _setupRequired = _setupRequired || required;
+    if (_setupMode != SetupMode::REQUIRED) _setupMode = mode;
     return;
   }
 
@@ -202,6 +263,9 @@ void NexHubIoT::_openSetup(bool required) {
 
   // Scan nearby Wi-Fi networks before enabling AP (essential on RP2040).
   _scanOptions = "";
+#if NEXHUB_IOT_PICO_RADIO
+  _wifiScanning = false;
+#endif
   WiFi.mode(WIFI_STA);
 #if defined(ESP32) || defined(ESP8266)
   // Stop the chip's own reconnecting: it blocks the scan and keeps moving the
@@ -282,10 +346,11 @@ void NexHubIoT::_openSetup(bool required) {
   _web->begin();
 
   _setupActive = true;
-  _setupRequired = required;
+  _setupMode = mode;
   _setupSaved = false;
   _setupSavedAtMs = 0;
   _setupStartedMs = millis();
+  _setupActivityMs = _setupStartedMs;
 
   _log("Setup page open on Wi-Fi '" + _apName + "' at http://" + apIp.toString());
 }
@@ -310,47 +375,61 @@ void NexHubIoT::_closeSetup() {
   _setupActive = false;
   _setupSaved = false;
   _setupSavedAtMs = 0;
+  _setupError = "";
   _scanOptions = "";
   _log("Setup page closed");
 }
 
 void NexHubIoT::_setupLoop(uint32_t now) {
-  if (_dns) _dns->processNextRequest();
-  if (_web) _web->handleClient();
-
-  if (_setupSaved) {
-    if ((now - _setupSavedAtMs) >= NEXHUB_IOT_SAVE_FLUSH_MS) {
-      bool wasRequired = _setupRequired;
-      _closeSetup();
-      if (!connectWiFi(_wifiSsid.c_str(), _wifiPass.c_str(), 15000)) {
-        if (wasRequired) {
-          _log("Could not join saved Wi-Fi; reopening setup page");
-          _openSetup(true);
-        }
-      }
-    }
-    return;
-  }
-
-  // On ESP32/ESP8266 (AP+STA), close automatically if the saved Wi-Fi returns.
-  if (!_setupRequired && isConnected()) {
+  // The saved Wi-Fi came back (ESP32/ESP8266 look for it in the background). Checked
+  // before serving the page, so it is never reachable from that Wi-Fi.
+  if (_setupMode == SetupMode::FALLBACK && !_setupSaved && isConnected()) {
     _log("Wi-Fi recovered; closing setup page");
     _closeSetup();
     return;
   }
 
-  if (!_setupRequired && _setupTimeoutMs > 0 && (now - _setupStartedMs) >= _setupTimeoutMs) {
+  if (_dns) _dns->processNextRequest();
+  if (_web) _web->handleClient();
+  now = millis();  // serving a page and writing to flash take time
+
+  if (_setupSaved) {
+    // Give the phone time to receive the "Settings saved" page before its Wi-Fi goes away.
+    if ((now - _setupSavedAtMs) >= NEXHUB_IOT_SAVE_FLUSH_MS) _finishSetup();
+    return;
+  }
+  if (_setupMode == SetupMode::REQUIRED) return;
+
+  uint32_t idle = _setupMode == SetupMode::FALLBACK ? NEXHUB_IOT_SETUP_FALLBACK_IDLE_MS : NEXHUB_IOT_SETUP_IDLE_MS;
+  if (WiFi.softAPgetStationNum() > 0 && idle < NEXHUB_IOT_SETUP_IDLE_MS) idle = NEXHUB_IOT_SETUP_IDLE_MS;
+  if ((now - _setupActivityMs) >= idle || (now - _setupStartedMs) >= NEXHUB_IOT_SETUP_MAX_MS) {
     _log("Setup page timed out; returning to Wi-Fi reconnect");
     _closeSetup();
     _wifiDisconnectedSinceMs = now ? now : 1;  // avoid immediate fallback reopen
-    if (_wifiSsid.length() > 0) {
-      WiFi.begin(_wifiSsid.c_str(), _wifiPass.c_str());
-    }
+    _lastWifiAttemptMs = 0;
+#if !NEXHUB_IOT_PICO_RADIO
+    if (_wifiSsid.length() > 0) _startWiFi();
+#endif
   }
+}
+
+// After "Save & Connect": try the new settings, and bring the page back with an
+// explanation when they do not work (a mistyped password, most of the time).
+void NexHubIoT::_finishSetup() {
+  _closeSetup();
+  if (connectWiFi(_wifiSsid.c_str(), _wifiPass.c_str(), 20000)) {
+    _retrySoon();
+    return;
+  }
+  _log("Could not join the saved Wi-Fi; reopening setup page");
+  _setupError = "The board could not connect to \"" + _wifiSsid +
+                "\". Check the name, type the password again and make sure the Wi-Fi is on.";
+  _openSetup(SetupMode::FALLBACK);
 }
 
 void NexHubIoT::_handleSetupPage() {
   if (!_web) return;
+  _setupActivityMs = millis();
   String mac = macAddress();
   String host = htmlEscape(endpointHost(_endpoint));
   String curSsid = htmlEscape(_wifiSsid);
@@ -358,7 +437,7 @@ void NexHubIoT::_handleSetupPage() {
   bool hasPass = _wifiSsid.length() > 0 && _wifiPass.length() > 0;
 
   String html;
-  html.reserve(2400);
+  html.reserve(2800 + _scanOptions.length());
   html += "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">";
   html += "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">";
   html += "<title>" + htmlEscape(_apName) + " Setup</title>";
@@ -371,9 +450,11 @@ void NexHubIoT::_handleSetupPage() {
   html += "button{width:100%;margin-top:18px;padding:12px;border:0;border-radius:10px;background:#0284c7;color:#fff;font-size:15px;font-weight:700;cursor:pointer}";
   html += ".meta{margin-top:14px;padding-top:12px;border-top:1px solid #e2e8f0;font-size:12px;color:#64748b}";
   html += ".hint{font-size:12px;color:#64748b;margin-top:3px}";
+  html += ".err{font-size:13px;color:#991b1b;background:#fee2e2;border-radius:8px;padding:10px 12px;margin:0 0 12px}";
   html += "</style></head><body><div class=\"card\">";
   html += "<h1>" + htmlEscape(_apName) + "</h1>";
   html += "<p class=\"sub\">Connect this board to Wi-Fi and " + host + ".</p>";
+  if (_setupError.length() > 0) html += "<p class=\"err\" role=\"alert\">" + htmlEscape(_setupError) + "</p>";
   html += "<form method=\"POST\" action=\"/save\">";
 
   if (_scanOptions.length() > 0) {
@@ -413,6 +494,7 @@ void NexHubIoT::_handleSetupPage() {
 
 void NexHubIoT::_handleSetupSave() {
   if (!_web) return;
+  _setupActivityMs = millis();
   String ssid = _web->arg("ssid");
   if (ssid.length() == 0) ssid = _web->arg("pick");
   ssid.trim();
@@ -431,6 +513,10 @@ void NexHubIoT::_handleSetupSave() {
 
   if (ssid.length() == 0 || ssid.length() > 32) {
     _web->send(400, "text/plain", "Please enter a Wi-Fi name (1-32 characters).");
+    return;
+  }
+  if (pass.length() > 0 && pass.length() < 8) {
+    _web->send(400, "text/plain", "The Wi-Fi password is too short: it has at least 8 characters. Go back and type it again.");
     return;
   }
   if (pass.length() > 64) {
@@ -454,7 +540,7 @@ void NexHubIoT::_handleSetupSave() {
 
   _wifiSsid = ssid;
   _wifiPass = pass;
-  _token = token;
+  _useToken(token);
   _setupSaved = true;
   _setupSavedAtMs = millis();
 
@@ -465,7 +551,7 @@ void NexHubIoT::_handleSetupSave() {
                 ".box{max-width:380px;margin:24px auto;background:#fff;border-radius:14px;padding:24px;box-shadow:0 4px 16px rgba(15,23,42,.08)}</style>"
                 "</head><body><div class=\"box\"><h2>Settings saved</h2><p>Connecting to <strong>" +
                 htmlEscape(ssid) +
-                "</strong>&hellip;</p><p style=\"color:#64748b;font-size:13px\">You can now close this page and return to your normal Wi-Fi.</p></div></body></html>";
+                "</strong>&hellip;</p><p style=\"color:#64748b;font-size:13px\">You can now close this page and return to your normal Wi-Fi. If the board cannot connect, its setup Wi-Fi comes back within a minute.</p></div></body></html>";
   _web->send(200, "text/html; charset=utf-8", html);
   _log("Setup settings saved for Wi-Fi '" + ssid + "'");
 }

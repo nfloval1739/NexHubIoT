@@ -1,6 +1,14 @@
 #include "NexHubIoT.h"
 #include "NexHubIoTCerts.h"
 
+#include <ctype.h>
+#include <math.h>
+#include <stdlib.h>
+
+#if NEXHUB_IOT_PICO_RADIO
+  #include <pico/cyw43_arch.h>
+#endif
+
 #if defined(ESP8266) && !defined(NEXHUB_IOT_FULL_CA_BUNDLE)
   #define NEXHUB_IOT_ROOT_CA NEXHUB_IOT_ROOT_CA_LIGHT
 #else
@@ -13,6 +21,70 @@ static const time_t NEXHUB_IOT_MIN_VALID_TIME = 1700000000;
 // Earliest gap between an early sync and the previous one.
 static const uint32_t NEXHUB_IOT_EVENT_GAP_MS = 2000;
 static const uint32_t NEXHUB_IOT_FOLLOW_UP_GAP_MS = 1000;
+// A few events go out 2 s apart; a sketch that keeps calling event() then gets one
+// every 5 s. RoomHub allows 20 syncs a minute: beyond that the board would be
+// answered with HTTP 429 and an ongoing alarm would go quiet.
+static const uint8_t  NEXHUB_IOT_EVENT_BURST = 5;
+static const uint32_t NEXHUB_IOT_EVENT_REFILL_MS = 5000;
+
+#if defined(ESP32)
+// How long a stalled TLS handshake may hold up the sketch.
+static const uint32_t NEXHUB_IOT_TLS_HANDSHAKE_S = 10;
+#endif
+
+static const size_t NEXHUB_IOT_MAX_TEXT = 160;  // characters (PROTOCOL.md §2.1)
+
+namespace {
+
+uint32_t later(uint32_t ms, uint8_t times, uint32_t cap) {
+  while (times > 0 && ms < cap) {
+    ms *= 2;
+    times--;
+  }
+  return ms > cap ? cap : ms;
+}
+
+// Cuts a text to the protocol's limit without splitting a character, and replaces
+// bytes that are not UTF-8 (for example noise read from a serial sensor) with '?'.
+// One bad byte would otherwise make the server refuse every request.
+String cleanText(const char* text) {
+  String out;
+  if (!text) return out;
+  const uint8_t* p = reinterpret_cast<const uint8_t*>(text);
+  for (size_t chars = 0; *p && chars < NEXHUB_IOT_MAX_TEXT; chars++) {
+    uint8_t c = p[0];
+    uint8_t len = c < 0x80 ? 1 : (c >= 0xC2 && c < 0xE0) ? 2 : (c >= 0xE0 && c < 0xF0) ? 3 : (c >= 0xF0 && c < 0xF5) ? 4 : 0;
+    for (uint8_t i = 1; i < len; i++) {
+      if ((p[i] & 0xC0) != 0x80) {  // also stops at the end of the text
+        len = 0;
+        break;
+      }
+    }
+    // Overlong forms, surrogates and values above U+10FFFF are not valid either.
+    if ((len == 3 && ((c == 0xE0 && p[1] < 0xA0) || (c == 0xED && p[1] > 0x9F))) ||
+        (len == 4 && ((c == 0xF0 && p[1] < 0x90) || (c == 0xF4 && p[1] > 0x8F)))) {
+      len = 0;
+    }
+    if (len == 0) {
+      out += '?';
+      p++;
+      continue;
+    }
+    for (uint8_t i = 0; i < len; i++) out += static_cast<char>(*p++);
+  }
+  return out;
+}
+
+bool validKey(const char* key) {
+  size_t n = strlen(key);
+  if (n == 0 || n > 48 || !isalpha(static_cast<unsigned char>(key[0]))) return false;
+  for (size_t i = 1; i < n; i++) {
+    if (!isalnum(static_cast<unsigned char>(key[i])) && key[i] != '_') return false;
+  }
+  return true;
+}
+
+}  // namespace
 
 NexHubIoT::NexHubIoT(const char* deviceToken, const char* endpoint)
     : _token(deviceToken ? deviceToken : ""),
@@ -48,15 +120,18 @@ bool NexHubIoT::connectWiFi(const char* ssid, const char* password, uint32_t tim
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
+#elif defined(ARDUINO_ARCH_RP2040)
+  WiFi.mode(WIFI_STA);
+  WiFi.setTimeout(timeoutMs);  // this core joins inside begin()
 #endif
-  WiFi.begin(_wifiSsid.c_str(), _wifiPass.c_str());
+  _startWiFi();
 
   uint32_t start = millis();
-  while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeoutMs) {
+  while (!isConnected() && (millis() - start) < timeoutMs) {
     _updateStatusLed(millis(), false);
     delay(200);
   }
-  bool ok = (WiFi.status() == WL_CONNECTED);
+  bool ok = isConnected();
   _wifiStateKnown = true;
   _wasWifiConnected = ok;
   _wifiDisconnectedSinceMs = ok ? 0 : millis();
@@ -72,6 +147,73 @@ bool NexHubIoT::connectWiFi(const char* ssid, const char* password, uint32_t tim
   }
   if (_wifiChangeCb) _wifiChangeCb(ok);
   return ok;
+}
+
+// Starts joining the saved network. A network without a password must be joined
+// without the argument: the Pico W and the UNO R4 WiFi refuse an empty password.
+void NexHubIoT::_startWiFi() {
+#if defined(ARDUINO_UNOR4_WIFI)
+  WiFi.setTimeout(0);  // the Wi-Fi module keeps joining on its own; do not wait inside begin()
+#endif
+  if (_wifiPass.length() > 0) {
+    WiFi.begin(_wifiSsid.c_str(), _wifiPass.c_str());
+  } else {
+    WiFi.begin(_wifiSsid.c_str());
+  }
+}
+
+// Called from loop() while Wi-Fi is down.
+void NexHubIoT::_reconnectWiFi(uint32_t now, uint32_t retryEvery) {
+#if NEXHUB_IOT_PICO_RADIO
+  // On this board joining holds up the sketch for as long as it takes. So first
+  // look, in the background, whether the network is there at all, and only then
+  // join. After failed attempts (wrong password) wait longer each time.
+  if (_wifiScanning) {
+    int found = WiFi.scanComplete();
+    if (found < 0 && (now - _wifiScanStartedMs) < 10000) return;
+    _wifiScanning = false;
+    bool visible = false;
+    for (int i = 0; i < found && !visible; i++) {
+      const char* name = WiFi.SSID(i);
+      visible = name && _wifiSsid == name;
+    }
+    WiFi.scanDelete();
+    // A hidden network never shows up in a scan: try it blindly now and then.
+    if (!visible && ++_wifiScanMisses < 12) return;
+    _wifiScanMisses = 0;
+    _log("Reconnecting Wi-Fi...");
+    WiFi.mode(WIFI_STA);
+    WiFi.setTimeout(10000);
+    _startWiFi();
+    if (_wifiJoinFailures < 255) _wifiJoinFailures++;  // back to 0 once connected
+    now = millis();
+    _lastWifiAttemptMs = now ? now : 1;
+    return;
+  }
+  retryEvery = later(retryEvery, _wifiJoinFailures, 300000);
+#endif
+  if (
+    _wifiSsid.length() == 0 ||
+    (now - _wifiDisconnectedSinceMs) < _wifiReconnectIntervalMs ||
+    (_lastWifiAttemptMs != 0 && (now - _lastWifiAttemptMs) < retryEvery)
+  ) {
+    return;
+  }
+  _lastWifiAttemptMs = now ? now : 1;
+#if NEXHUB_IOT_PICO_RADIO
+  WiFi.disconnect();
+  WiFi.scanNetworks(true);
+  _wifiScanning = true;
+  _wifiScanStartedMs = now;
+#else
+  _log("Reconnecting Wi-Fi...");
+  #if defined(ESP32)
+  WiFi.disconnect(false);
+  #else
+  WiFi.disconnect();
+  #endif
+  _startWiFi();
+#endif
 }
 
 void NexHubIoT::setWiFiReconnectInterval(uint32_t intervalMs) {
@@ -175,35 +317,53 @@ void NexHubIoT::_readErrorBody(const String& body) {
   _retryAfterMs = retry;
 }
 
+void NexHubIoT::_startNtp(uint32_t now) {
+  _timeRequested = true;
+  _timeRequestedMs = now;
+  _log(String("Setting the clock from ") + _ntpPrimary);
+#if defined(ARDUINO_ARCH_RP2040)
+  NTP.begin(_ntpPrimary, _ntpSecondary ? _ntpSecondary : _ntpPrimary);
+#elif defined(ESP32) || defined(ESP8266)
+  // configTime() also sets the time zone to UTC: put back the one the sketch chose.
+  const char* tz = getenv("TZ");
+  String zone = tz ? tz : "";
+  configTime(0, 0, _ntpPrimary, _ntpSecondary);
+  if (tz) {
+    setenv("TZ", zone.c_str(), 1);
+    tzset();
+  }
+#endif
+}
+
 // Certificates are only valid between two dates, so TLS needs the real time.
-// Starts NTP once, then waits up to 10 s; later syncs retry if it is still unset.
-bool NexHubIoT::_ensureTime() {
-  if (timeIsSet()) return true;
+// loop() calls this and simply comes back later, so a network that blocks NTP
+// does not hold up the sketch.
+bool NexHubIoT::_clockReady(uint32_t now) {
 #if defined(ARDUINO_UNOR4_WIFI)
+  (void)now;
   return true;  // the Wi-Fi module keeps its own clock and certificate store
 #else
-  if (!_timeRequested) {
-    _timeRequested = true;
-    _log(String("Setting the clock from ") + _ntpPrimary);
-  #if defined(ARDUINO_ARCH_RP2040)
-    NTP.begin(_ntpPrimary, _ntpSecondary ? _ntpSecondary : _ntpPrimary);
-  #else
-    configTime(0, 0, _ntpPrimary, _ntpSecondary);
-  #endif
+  if (timeIsSet()) return true;
+  if (!_timeRequested || (now - _timeRequestedMs) >= 60000) {
+    _startNtp(now);
+    _lastError = "Waiting for network time (NTP). Certificates cannot be checked without the date.";
   }
+  return false;
+#endif
+}
+
+// For syncNow() and ping(), which the sketch calls directly: waits up to 10 s.
+bool NexHubIoT::_ensureTime() {
   uint32_t start = millis();
-  while (!timeIsSet() && (millis() - start) < 10000) {
+  while (!_clockReady(millis())) {
+    if ((millis() - start) >= 10000) {
+      _lastError = "Waiting for network time (NTP). Certificates cannot be checked without the date.";
+      _log(_lastError);
+      return false;
+    }
     delay(100);
   }
-  if (!timeIsSet()) {
-    _lastError = "Waiting for network time (NTP). Certificates cannot be checked without the date.";
-    _log(_lastError);
-    _timeRequested = false;  // ask again next time
-    return false;
-  }
-  _log("Clock set");
   return true;
-#endif
 }
 
 void NexHubIoT::setDebug(bool enabled) {
@@ -211,6 +371,12 @@ void NexHubIoT::setDebug(bool enabled) {
 }
 
 bool NexHubIoT::isConnected() const {
+#if NEXHUB_IOT_PICO_RADIO
+  #if NEXHUB_IOT_HAS_SETUP
+  if (_setupActive) return false;  // the radio is serving the setup page
+  #endif
+  if (cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA) != CYW43_LINK_JOIN) return false;
+#endif
   return WiFi.status() == WL_CONNECTED;
 }
 
@@ -242,6 +408,9 @@ void NexHubIoT::_updateStatusLed(uint32_t now, bool connected) {
   if (_statusLedPin < 0) return;
   uint32_t phase = now % 1200;
   bool pulse = connected && (phase < 100 || (phase >= 200 && phase < 300));
+#if NEXHUB_IOT_HAS_SETUP
+  if (_setupActive) pulse = (now % 300) < 150;
+#endif
   digitalWrite(_statusLedPin, (pulse == _statusLedActiveHigh) ? HIGH : LOW);
 }
 
@@ -250,32 +419,31 @@ NexHubIoT::StateSlot* NexHubIoT::_findOrCreateState(const char* key) {
   for (uint8_t i = 0; i < _stateCount; i++) {
     if (_state[i].key == key) return &_state[i];
   }
-  if (_stateCount >= NEXHUB_IOT_MAX_CHANNELS) return nullptr;
+  if (_stateCount >= NEXHUB_IOT_MAX_CHANNELS) {
+    _warnOnce(WARN_CHANNELS, String("Channel '") + key + "' is NOT sent: at most " + String(NEXHUB_IOT_MAX_CHANNELS) + " channels per board.");
+    return nullptr;
+  }
+  if (!validKey(key)) {
+    _warnOnce(WARN_KEY, String("Channel name '") + key + "' may be ignored by the server: use a letter first, then letters, digits or _, at most 48.");
+  }
   StateSlot* slot = &_state[_stateCount++];
   slot->key = key;
   return slot;
 }
 
-void NexHubIoT::set(const char* key, float value) {
-  StateSlot* s = _findOrCreateState(key);
-  if (!s) return;
-  s->kind = ValueKind::NUMBER;
-  s->numVal = static_cast<double>(value);
+// Mistakes in the sketch that would otherwise be silent. Printed once, also without setDebug(true).
+void NexHubIoT::_warnOnce(uint8_t flag, const String& msg) {
+  if (_warned & flag) return;
+  _warned |= flag;
+  Serial.print("[NexHubIoT] WARNING: ");
+  Serial.println(msg);
 }
 
-void NexHubIoT::set(const char* key, double value) {
+void NexHubIoT::_setNumber(const char* key, double value) {
   StateSlot* s = _findOrCreateState(key);
   if (!s) return;
   s->kind = ValueKind::NUMBER;
   s->numVal = value;
-}
-
-void NexHubIoT::set(const char* key, int value) {
-  set(key, static_cast<double>(value));
-}
-
-void NexHubIoT::set(const char* key, long value) {
-  set(key, static_cast<double>(value));
 }
 
 void NexHubIoT::set(const char* key, bool value) {
@@ -289,95 +457,60 @@ void NexHubIoT::set(const char* key, const char* value) {
   StateSlot* s = _findOrCreateState(key);
   if (!s) return;
   s->kind = ValueKind::TEXT;
-  s->strVal = value ? value : "";
+  s->strVal = cleanText(value);
 }
 
-void NexHubIoT::set(const char* key, const String& value) {
-  set(key, value.c_str());
-}
-
-void NexHubIoT::sendEvery(uint32_t intervalMs, const char* key, float value) {
+// True when `key` was last stamped at least intervalMs ago (and stamps it).
+bool NexHubIoT::_stampDue(uint32_t intervalMs, const char* key) {
   StateSlot* s = _findOrCreateState(key);
-  if (!s) return;
+  if (!s) return false;
   uint32_t now = millis();
-  if (s->lastStampedMs == 0 || (now - s->lastStampedMs) >= intervalMs) {
-    s->lastStampedMs = now;
-    s->kind = ValueKind::NUMBER;
-    s->numVal = static_cast<double>(value);
-  }
-}
-
-void NexHubIoT::sendEvery(uint32_t intervalMs, const char* key, bool value) {
-  StateSlot* s = _findOrCreateState(key);
-  if (!s) return;
-  uint32_t now = millis();
-  if (s->lastStampedMs == 0 || (now - s->lastStampedMs) >= intervalMs) {
-    s->lastStampedMs = now;
-    s->kind = ValueKind::BOOL;
-    s->boolVal = value;
-  }
-}
-
-void NexHubIoT::sendEvery(uint32_t intervalMs, const char* key, const char* value) {
-  StateSlot* s = _findOrCreateState(key);
-  if (!s) return;
-  uint32_t now = millis();
-  if (s->lastStampedMs == 0 || (now - s->lastStampedMs) >= intervalMs) {
-    s->lastStampedMs = now;
-    s->kind = ValueKind::TEXT;
-    s->strVal = value ? value : "";
-  }
+  if (s->lastStampedMs != 0 && (now - s->lastStampedMs) < intervalMs) return false;
+  s->lastStampedMs = now ? now : 1;
+  return true;
 }
 
 void NexHubIoT::sendNow() {
   _eventPending = true;
 }
 
-void NexHubIoT::event(const char* key, float value) {
-  set(key, value);
-  sendNow();
-}
-
-void NexHubIoT::event(const char* key, bool value) {
-  set(key, value);
-  sendNow();
-}
-
-void NexHubIoT::event(const char* key, const char* value) {
-  set(key, value);
-  sendNow();
+void NexHubIoT::_addHandler(const char* key, const HandlerSlot& handler) {
+  if (!key || !key[0]) return;
+  if (_handlerCount >= NEXHUB_IOT_MAX_HANDLERS) {
+    _warnOnce(WARN_HANDLERS, String("Control '") + key + "' will NOT work: at most " + String(NEXHUB_IOT_MAX_HANDLERS) + " controls per board.");
+    return;
+  }
+  _handlers[_handlerCount] = handler;
+  _handlers[_handlerCount].key = key;
+  _handlerCount++;
 }
 
 void NexHubIoT::onToggle(const char* key, ToggleHandler handler) {
-  if (!key || _handlerCount >= NEXHUB_IOT_MAX_HANDLERS) return;
-  HandlerSlot& slot = _handlers[_handlerCount++];
-  slot.key = key;
+  HandlerSlot slot;
   slot.kind = HandlerKind::TOGGLE;
   slot.toggleCb = handler;
+  _addHandler(key, slot);
 }
 
 void NexHubIoT::onTrigger(const char* key, TriggerHandler handler) {
-  if (!key || _handlerCount >= NEXHUB_IOT_MAX_HANDLERS) return;
-  HandlerSlot& slot = _handlers[_handlerCount++];
-  slot.key = key;
+  HandlerSlot slot;
   slot.kind = HandlerKind::TRIGGER;
   slot.triggerCb = handler;
+  _addHandler(key, slot);
 }
 
 void NexHubIoT::onSlider(const char* key, SliderHandler handler) {
-  if (!key || _handlerCount >= NEXHUB_IOT_MAX_HANDLERS) return;
-  HandlerSlot& slot = _handlers[_handlerCount++];
-  slot.key = key;
+  HandlerSlot slot;
   slot.kind = HandlerKind::SLIDER;
   slot.sliderCb = handler;
+  _addHandler(key, slot);
 }
 
 void NexHubIoT::onText(const char* key, TextHandler handler) {
-  if (!key || _handlerCount >= NEXHUB_IOT_MAX_HANDLERS) return;
-  HandlerSlot& slot = _handlers[_handlerCount++];
-  slot.key = key;
+  HandlerSlot slot;
   slot.kind = HandlerKind::TEXT;
   slot.textCb = handler;
+  _addHandler(key, slot);
 }
 
 void NexHubIoT::_queueAck(const String& id, bool ok, const String& error) {
@@ -422,16 +555,20 @@ void NexHubIoT::_dispatchCommand(const String& id, const String& channel, JsonVa
     _queueAck(id, true);
     return;
   }
+  // Before running it: the callback itself may cause the same command to arrive again.
+  if (id.length() > 0) _rememberCommand(id);
   bool handled = false;
   for (uint8_t i = 0; i < _handlerCount; i++) {
     if (_handlers[i].key != channel) continue;
     handled = true;
+    // The new value is recorded before the callback, so a callback that refuses the
+    // command (tank already full) can report the real one with set().
     switch (_handlers[i].kind) {
       case HandlerKind::TOGGLE:
         if (_handlers[i].toggleCb) {
           bool on = _asBool(val);
-          _handlers[i].toggleCb(on);
           set(channel.c_str(), on);
+          _handlers[i].toggleCb(on);
         }
         break;
       case HandlerKind::TRIGGER:
@@ -440,37 +577,40 @@ void NexHubIoT::_dispatchCommand(const String& id, const String& channel, JsonVa
       case HandlerKind::SLIDER:
         if (_handlers[i].sliderCb) {
           float num = val.as<float>();
-          _handlers[i].sliderCb(num);
           set(channel.c_str(), num);
+          _handlers[i].sliderCb(num);
         }
         break;
       case HandlerKind::TEXT:
         if (_handlers[i].textCb) {
-          String txt = val.as<String>();
-          _handlers[i].textCb(txt);
+          String txt = val.isNull() ? String("") : val.as<String>();
           set(channel.c_str(), txt);
+          _handlers[i].textCb(txt);
         }
         break;
     }
   }
-  if (id.length() > 0) _rememberCommand(id);
   _queueAck(id, handled, handled ? "" : "No handler registered");
 }
 
 void NexHubIoT::_dispatchCommands(JsonArrayConst cmds) {
   if (cmds.isNull()) return;
+  _dispatching = true;
   for (JsonObjectConst cmd : cmds) {
     String id = cmd["id"] | "";
     String ch = cmd["channel"] | "";
     if (ch.length() == 0) continue;
     _dispatchCommand(id, ch, cmd["value"]);
   }
+  _dispatching = false;
 }
 
 void NexHubIoT::loop() {
+  if (_dispatching) return;  // called from inside a control callback
   uint32_t now = millis();
 
 #if NEXHUB_IOT_HAS_SETUP
+  _checkSetupButton(now);
   if (_setupActive) {
     _setupLoop(now);
     now = millis();
@@ -486,6 +626,13 @@ void NexHubIoT::loop() {
     if (connected) {
       _wifiDisconnectedSinceMs = 0;
       _consecutiveFailures = 0;
+#if NEXHUB_IOT_PICO_RADIO
+      _wifiJoinFailures = 0;
+      _wifiScanMisses = 0;
+#endif
+#if NEXHUB_IOT_HAS_PUSH
+      _pushBackoffMs = 5000;
+#endif
       IPAddress ip = WiFi.localIP();
       _log(
         "Wi-Fi connected, IP: " + String(ip[0]) + "." + String(ip[1]) + "." +
@@ -504,42 +651,30 @@ void NexHubIoT::loop() {
 
   if (!connected) {
     _snapshotHistory(now);
+    uint32_t retryEvery = _wifiReconnectIntervalMs;
 #if NEXHUB_IOT_HAS_SETUP
     // Wi-Fi gone for a long time (new router, changed password): open the setup page by itself.
     if (
       _setupConfigured && !_setupActive && _setupFallbackMs > 0 && _wifiDisconnectedSinceMs != 0 &&
       (now - _wifiDisconnectedSinceMs) >= _setupFallbackMs
     ) {
-      _openSetup(false);
+      _openSetup(SetupMode::FALLBACK);
+      now = millis();
     }
-  #if defined(ARDUINO_ARCH_RP2040)
-    if (_setupActive) return;  // the Pico W radio serves the setup page instead of retrying
-  #endif
-#endif
-    // Non-blocking auto-reconnect when Wi-Fi drops.
-    uint32_t retryEvery = _wifiReconnectIntervalMs;
-#if NEXHUB_IOT_HAS_SETUP && (defined(ESP32) || defined(ESP8266))
     if (_setupActive) {
-      // Each attempt moves the radio off the setup network's channel, which can
-      // drop the phone from the page: never while a phone is connected, and rarely otherwise.
-      if (WiFi.softAPgetStationNum() > 0) return;
-      if (retryEvery < 120000) retryEvery = 120000;
+  #if defined(ARDUINO_ARCH_RP2040)
+      return;  // the Pico W radio serves the setup page instead of retrying
+  #else
+      // Only look for the saved Wi-Fi when that is what we are waiting for. Each
+      // attempt moves the radio off the setup network's channel, which can drop the
+      // phone from the page: never while a phone is connected, rarely otherwise.
+      if (_setupMode != SetupMode::FALLBACK || WiFi.softAPgetStationNum() > 0) return;
+      if (retryEvery < 60000) retryEvery = 60000;
+      if ((now - _setupStartedMs) < retryEvery) return;
+  #endif
     }
 #endif
-    if (
-      _wifiSsid.length() > 0 &&
-      (now - _wifiDisconnectedSinceMs) >= retryEvery &&
-      (_lastWifiAttemptMs == 0 || (now - _lastWifiAttemptMs) >= retryEvery)
-    ) {
-      _lastWifiAttemptMs = now ? now : 1;
-      _log("Reconnecting Wi-Fi...");
-    #if defined(ESP32)
-      WiFi.disconnect(false);
-    #else
-      WiFi.disconnect();
-    #endif
-      WiFi.begin(_wifiSsid.c_str(), _wifiPass.c_str());
-    }
+    _reconnectWiFi(now, retryEvery);
     return;
   }
 
@@ -548,40 +683,104 @@ void NexHubIoT::loop() {
     _snapshotHistory(now);
   }
 
+  if (!_insecureTls && !_clockReady(now)) return;  // NTP is on its way; come back later
+
 #if NEXHUB_IOT_HAS_PUSH
   _pushLoop(now);
 #endif
 
-  // Exponential back-off up to 60 s on repeated errors, but never faster than the
-  // normal interval (a server that slowed a board down must not get more requests
-  // when it fails) and never sooner than the server's retry_after_ms.
-  uint32_t backoff = _syncIntervalMs;
-  if (_consecutiveFailures > 0) {
-    uint8_t shift = _consecutiveFailures > 4 ? 4 : _consecutiveFailures;
-    uint32_t grown = _syncIntervalMs << shift;
-    if (grown > 60000) grown = 60000;
-    if (grown > backoff) backoff = grown;
-    if (_retryAfterMs > backoff) backoff = _retryAfterMs;
-  }
-
+  // Read the time again: connecting above, or a sync started by the sketch in a
+  // callback, may have taken a while.
+  now = millis();
   uint32_t sinceLast = now - _lastSyncMs;
-  bool due = (_lastSyncMs == 0 || sinceLast >= backoff);
-  bool early = _consecutiveFailures == 0 && _lastSyncMs != 0 && (
-    (_eventPending && sinceLast >= NEXHUB_IOT_EVENT_GAP_MS) ||
-    (_ackSyncPending && sinceLast >= NEXHUB_IOT_FOLLOW_UP_GAP_MS)
-  );
-  if (!due && !early) return;
+  if (_lastSyncMs == 0 || sinceLast >= _syncWaitMs() || _earlySyncDue(now, sinceLast)) _runSync();
+}
 
+// Time between two syncs. After errors it doubles up to 60 s, but is never shorter
+// than the normal interval (a server that slowed a board down must not get more
+// requests when it fails) nor than the server's retry_after_ms. HTTP 429 is not an
+// outage, only a request to wait: no doubling.
+uint32_t NexHubIoT::_syncWaitMs() const {
+  uint32_t wait = _syncIntervalMs;
+  if (_consecutiveFailures == 0) return wait;
+  if (!(_lastHttpStatus == 429 && _retryAfterMs > 0)) {
+    uint32_t grown = later(_syncIntervalMs, _consecutiveFailures > 4 ? 4 : _consecutiveFailures, 60000);
+    if (grown > wait) wait = grown;
+  }
+  return _retryAfterMs > wait ? _retryAfterMs : wait;
+}
+
+// Is there something that should not wait for the normal interval? Events, results
+// of commands and the rest of a history backlog.
+bool NexHubIoT::_earlySyncDue(uint32_t now, uint32_t sinceLast) {
+  // Refill the event allowance.
+  while (_eventTokens < NEXHUB_IOT_EVENT_BURST && (now - _eventTokenMs) >= NEXHUB_IOT_EVENT_REFILL_MS) {
+    _eventTokens++;
+    _eventTokenMs += NEXHUB_IOT_EVENT_REFILL_MS;
+  }
+  if (!_eventPending && !_ackSyncPending) return false;
+
+  if (_consecutiveFailures > 0) {
+    // After an error: sooner than the normal back-off, but not in a rush.
+    uint32_t gap = _retryAfterMs > 0
+      ? _retryAfterMs
+      : later(5000, _consecutiveFailures > 5 ? 4 : _consecutiveFailures - 1, 60000);
+    if (sinceLast < gap || sinceLast < NEXHUB_IOT_EVENT_GAP_MS) return false;
+  } else if (_ackSyncPending && sinceLast >= NEXHUB_IOT_FOLLOW_UP_GAP_MS) {
+    return true;
+  }
+  if (_eventPending) {
+    if (sinceLast < NEXHUB_IOT_EVENT_GAP_MS || _eventTokens == 0) return false;
+    if (_eventTokens == NEXHUB_IOT_EVENT_BURST) _eventTokenMs = now;
+    _eventTokens--;
+  }
+  return true;
+}
+
+// One sync with the right reason. Anything urgent stays pending when it fails.
+bool NexHubIoT::_runSync() {
   const char* reason = !_bootSyncDone ? "boot" : (_eventPending ? "event" : (_ackSyncPending ? "ack" : "interval"));
   bool wasEvent = _eventPending;
+  bool wasFollowUp = _ackSyncPending;
   _eventPending = false;
   _ackSyncPending = false;
+  uint32_t now = millis();
   _lastSyncMs = now ? now : 1;
   if (_sync(reason)) {
     _bootSyncDone = true;
-  } else if (wasEvent) {
-    _eventPending = true;  // still important: send it as an event once the server answers
+    return true;
   }
+  _eventPending = _eventPending || wasEvent;
+  _ackSyncPending = _ackSyncPending || wasFollowUp;
+  return false;
+}
+
+// Forget earlier errors, so the next sync happens at once.
+void NexHubIoT::_retrySoon() {
+  _consecutiveFailures = 0;
+  _retryAfterMs = 0;
+  _lastSyncMs = 0;
+}
+
+// Another token means another device on the server: nothing that belongs to the old
+// one may be sent for the new one.
+void NexHubIoT::_useToken(const String& token) {
+  if (token == _token) return;
+  _token = token;
+  _ackCount = 0;
+  for (uint8_t i = 0; i < NEXHUB_IOT_RECENT_COMMANDS; i++) _recentCommands[i] = "";
+  _dropHistory(_historyCount);
+  _features = 0;
+  _maxBody = 4096;
+  _bootSyncDone = false;
+  _desiredRestored = false;
+  _serverReachable = false;
+  _eventPending = false;
+  _ackSyncPending = false;
+#if NEXHUB_IOT_HAS_PUSH
+  _pushStop();
+#endif
+  _retrySoon();
 }
 
 String NexHubIoT::_pingUrl() const {
@@ -634,9 +833,15 @@ bool NexHubIoT::ping(uint32_t* latencyMs) {
 }
 
 bool NexHubIoT::syncNow() {
-  bool ok = _sync(_bootSyncDone ? "interval" : "boot");
-  if (ok) _bootSyncDone = true;
-  return ok;
+  if (_dispatching) {
+    _ackSyncPending = true;
+    return false;
+  }
+  if (!isConnected()) {
+    _lastError = "Wi-Fi not connected";
+    return false;
+  }
+  return _runSync();
 }
 
 void NexHubIoT::_addNetwork(JsonDocument& doc) const {
@@ -762,6 +967,9 @@ bool NexHubIoT::_sync(const char* reason) {
 
   JsonObjectConst data = resDoc["data"];
   if (data.isNull()) return true;
+  if (!data["ignored_keys"].isNull()) {
+    _log("The server ignored channels with an invalid name: " + data["ignored_keys"].as<String>());
+  }
 
   uint32_t serverTime = data["server_time"] | 0UL;
   if (serverTime > static_cast<uint32_t>(NEXHUB_IOT_MIN_VALID_TIME)) {
@@ -793,7 +1001,9 @@ bool NexHubIoT::_sync(const char* reason) {
 
   if (_restoreDesired && !_desiredRestored) {
     _desiredRestored = true;  // once per start-up, so local changes are never overridden
+    _dispatching = true;
     _applyDesiredState(data["desired"]);
+    _dispatching = false;
   }
   return true;
 }
@@ -818,20 +1028,20 @@ void NexHubIoT::_applyDesiredState(JsonObjectConst desired) {
       bool on = _asBool(val);
       if (current && current->kind == ValueKind::BOOL && current->boolVal == on) continue;
       _log("Restoring " + h.key);
-      h.toggleCb(on);
       set(h.key.c_str(), on);
+      h.toggleCb(on);
     } else if (h.kind == HandlerKind::SLIDER && h.sliderCb) {
       float num = val.as<float>();
       if (current && current->kind == ValueKind::NUMBER && fabs(current->numVal - num) < 1e-6) continue;
       _log("Restoring " + h.key);
-      h.sliderCb(num);
       set(h.key.c_str(), num);
+      h.sliderCb(num);
     } else if (h.kind == HandlerKind::TEXT && h.textCb) {
       String txt = val.as<String>();
       if (current && current->kind == ValueKind::TEXT && current->strVal == txt) continue;
       _log("Restoring " + h.key);
-      h.textCb(txt);
       set(h.key.c_str(), txt);
+      h.textCb(txt);
     }
   }
 }
@@ -861,6 +1071,7 @@ bool NexHubIoT::_httpRequest(const char* method, const String& urlIn, const Stri
     return false;
   }
   http.setTimeout(10000);
+  client.setHandshakeTimeout(NEXHUB_IOT_TLS_HANDSHAKE_S);  // the core waits up to 120 s
   http.addHeader("Authorization", "Bearer " + _token);
   http.addHeader("X-NexHub-Client", _clientHeader());
   if (!isGet) {
@@ -986,7 +1197,7 @@ bool NexHubIoT::_httpRequest(const char* method, const String& urlIn, const Stri
   if (_lastHttpStatus == 0) _lastHttpStatus = -1;  // no status line (timed out)
   bool ok = (_lastHttpStatus >= 200 && _lastHttpStatus < 300);
   if (!ok) {
-    _lastError = "HTTP " + String(_lastHttpStatus);
+    _lastError = _lastHttpStatus > 0 ? "HTTP " + String(_lastHttpStatus) : String("No reply from the server (timed out)");
     _log(_lastError);
   }
   return ok;

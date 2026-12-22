@@ -4,11 +4,13 @@
 // - On first boot, the board opens a Wi-Fi network ("RoomHub-Sensor") with a
 //   phone-friendly setup page showing the board's MAC address (useful for
 //   MikroTik hotspot whitelisting).
-// - If the kost Wi-Fi password later rotates and the board stays offline for
+// - If the kos Wi-Fi password later changes and the board stays offline for
 //   10 minutes, it reopens the setup page automatically so staff can update
 //   Wi-Fi without reflashing (leaving the device token blank keeps the stored one).
-// - Holding the setup button (GPIO 0 on most ESP32/ESP8266 boards) at start-up
-//   also opens the setup page immediately.
+// - Holding the setup button for 3 seconds while the board is running also opens
+//   the setup page. (Do not hold BOOT/FLASH while switching the board on: the chip
+//   then waits for a new sketch instead of starting this one.)
+// - The status LED blinks quickly while the setup page is open.
 #include <NexHubIoT.h>
 
 const int SETUP_BUTTON_PIN = 0;  // BOOT button on ESP32 / FLASH button on ESP8266
@@ -23,9 +25,9 @@ NexHubIoT hub("", NEXHUB_IOT_ROOMHUB_ENDPOINT);
 
 void setup() {
   Serial.begin(115200);
-  hub.setFirmwareVersion("1.3.0");
+  hub.setFirmwareVersion("1.0.0");
   hub.setDebug(true);
-  hub.setSetupButton(SETUP_BUTTON_PIN, true);  // active LOW
+  hub.setSetupButton(SETUP_BUTTON_PIN, true);  // LOW when pressed; hold for 3 s
   hub.setSetupFallback(600000);                // reopen setup after 10 min offline
   hub.setStatusLed(STATUS_LED_PIN);
 

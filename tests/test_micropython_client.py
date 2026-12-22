@@ -106,7 +106,8 @@ class NexHubMicroPythonTests(unittest.TestCase):
         hub = nexhub_iot.NexHubIoT("t")
         hub.features = ("history",)
         hub.max_body = 1024
-        hub.set("note", "z" * 900)  # the request itself leaves no room this time
+        for i in range(5):
+            hub.set("note%d" % i, "z" * 160)  # the request itself leaves no room this time
         hub._history.append({"t": 1800000000, "state": {"temp": 21.0}})
         data = {"features": ["history"], "max_body": 1024}
         with patch.object(nexhub_iot, "https_request", self._fake_server(data=data)):
@@ -213,6 +214,189 @@ class NexHubMicroPythonTests(unittest.TestCase):
         self.assertEqual(hub._ping_url(), "https://iot.example.org:8443/api/v1/iot/ping/")
         hub = nexhub_iot.NexHubIoT("t", endpoint=nexhub_iot.ROOMHUB_ENDPOINT)
         self.assertEqual(hub._ping_url(), "https://roomhub.me/api/v1/iot/ping/")
+
+    # --- 1.3.2 regressions -------------------------------------------------
+
+    def test_callback_that_reports_an_event_does_not_run_the_command_twice(self):
+        hub = nexhub_iot.NexHubIoT("t")
+        ran = []
+
+        def open_gate():
+            ran.append(1)
+            self.assertFalse(hub.event("gate_open", True))  # postponed, not lost
+            self.assertFalse(hub.sync())
+        hub.on_trigger("gate", open_gate)
+        sent = []
+        data = {"commands": [{"id": "c1", "channel": "gate", "value": True, "mode": "trigger"}]}
+        with patch.object(nexhub_iot, "https_request", self._fake_server(data=data, sent=sent)):
+            self.assertTrue(hub.sync())
+            self.assertEqual(len(sent), 1)
+            self.assertTrue(hub.sync())  # the server hands the command over again
+        self.assertEqual(len(ran), 1)
+        self.assertEqual(sent[1]["reason"], "event")
+        self.assertEqual(sent[1]["state"], {"gate_open": True})
+        self.assertEqual(sent[1]["acks"], [{"id": "c1", "ok": True}])
+
+    def test_callback_can_refuse_a_command_or_fail(self):
+        hub = nexhub_iot.NexHubIoT("t")
+        hub.on_toggle("pump", lambda on: hub.set("pump", False))  # tank is full
+        hub.on_control("speed", lambda value: 1 / 0)
+        hub.set("speed", 10)
+        hub.handle_commands([{"id": "c1", "channel": "pump", "value": True},
+                             {"id": "c2", "channel": "speed", "value": 50}])
+        self.assertEqual(hub.state, {"pump": False, "speed": 10})
+        self.assertEqual([a["ok"] for a in hub._pending_acks], [True, False])
+
+    def test_event_from_a_callback_survives_the_event_sync_that_delivered_the_command(self):
+        hub = nexhub_iot.NexHubIoT("t")
+        hub.on_trigger("gate", lambda: hub.event("gate_open", True))
+        data = {"commands": [{"id": "c1", "channel": "gate"}]}
+        with patch.object(nexhub_iot, "https_request", self._fake_server(data=data)):
+            self.assertTrue(hub.event("smoke", False))
+        self.assertTrue(hub._event_pending)
+
+    def test_failed_sensor_reads_are_sent_as_null(self):
+        hub = nexhub_iot.NexHubIoT("t")
+        hub.set("temp", float("nan"))
+        hub.set("level", float("inf"))
+        hub.set("ok", 21.5)
+        hub.set("note", "x" * 500)
+        self.assertTrue(hub.record_history(force=True))
+        self.assertEqual(hub._history[0]["state"], {"ok": 21.5})
+        body, _, _ = hub._pack_payload("interval")
+        self.assertNotIn("NaN", body)
+        self.assertNotIn("Infinity", body)
+        state = json.loads(body)["state"]
+        self.assertEqual((state["temp"], state["level"], state["ok"]), (None, None, 21.5))
+        self.assertEqual(len(state["note"]), 160)
+
+    def test_strange_replies_do_not_stop_the_board(self):
+        for reply in (b"[]", b"null", b"<html>", b'{"data": [1]}', b'{"data": {"commands": {"a": 1}, "desired": []}}',
+                      b'{"data": {"commands": ["x"]}}'):
+            hub = nexhub_iot.NexHubIoT("t")
+            hub.features = ("history",)
+            hub.set("temp", 20.0)
+            hub.record_history(force=True)
+            hub._queue_ack("c1", True)
+            with patch.object(nexhub_iot, "https_request", lambda *a, **k: (200, reply)):
+                self.assertTrue(hub.sync(), reply)
+            self.assertEqual((hub._pending_acks, hub.history_count), ([], 0), reply)  # accepted: not sent twice
+
+    def test_continuous_alarm_stays_within_the_servers_limit(self):
+        hub = nexhub_iot.NexHubIoT("t")
+        clock = [100000]
+        sent_at = []
+
+        def server(*_args, **_kwargs):
+            sent_at.append(clock[0])
+            return 200, b'{"success": true, "data": {}}'
+
+        def sleep(seconds):
+            clock[0] += int(seconds * 1000)
+        with patch.object(nexhub_iot, "https_request", server), \
+                patch.object(nexhub_iot, "_ticks_ms", lambda: clock[0]), \
+                patch.object(nexhub_iot.time, "sleep", sleep):
+            while clock[0] < 400000:
+                hub.event("smoke", True)
+                clock[0] += 100
+        tokens, last = 6.0, sent_at[0]  # RoomHub: 20 a minute, 6 at once
+        for at in sent_at:
+            tokens = min(6.0, tokens + (at - last) / 3000)
+            last = at
+            self.assertGreaterEqual(tokens, 1)
+            tokens -= 1
+        self.assertLessEqual(max(b - a for a, b in zip(sent_at, sent_at[1:])), 5200)
+
+    def test_next_delay_backs_off_and_hurries_when_something_waits(self):
+        hub = nexhub_iot.NexHubIoT("t")
+        clock = [100000]
+        with patch.object(nexhub_iot, "_ticks_ms", lambda: clock[0]):
+            with patch.object(nexhub_iot, "https_request", self._fake_server(data={"next_sync_ms": 15000})):
+                hub.sync()
+            self.assertEqual(hub.next_delay_ms, 15000)
+            clock[0] += 4000
+            self.assertEqual(hub.next_delay_ms, 11000)
+            with patch.object(nexhub_iot, "https_request", self._fake_server(status=503)):
+                delays = []
+                for _ in range(4):
+                    hub.sync()
+                    delays.append(hub.next_delay_ms)
+            self.assertEqual(delays, [30000, 60000, 60000, 60000])
+            hub._event_pending = True
+            self.assertEqual(hub.next_delay_ms, 40000)
+            slow = json.dumps({"error": "Slow down", "retry_after_ms": 20000}).encode()
+            with patch.object(nexhub_iot, "https_request", lambda *a, **k: (429, slow)):
+                hub.sync()
+            self.assertEqual(hub.next_delay_ms, 20000)
+            data = {"next_sync_ms": 3600000, "commands": [{"id": "c1", "channel": "x"}]}
+            with patch.object(nexhub_iot, "https_request", self._fake_server(data=data)):
+                hub.sync()
+            self.assertEqual(hub.next_delay_ms, 1000)  # result of the command
+            with patch.object(nexhub_iot, "https_request", self._fake_server(status=503)):
+                hub._pending_acks, hub._ack_sync_pending = [], False
+                hub.sync()
+            self.assertEqual(hub.next_delay_ms, 3600000)  # never faster than the normal interval
+
+    def _fake_network(self, calls, connected=False):
+        class FakeWLAN:
+            def __init__(self, _iface):
+                pass
+
+            def active(self, _on):
+                pass
+
+            def isconnected(self):
+                return connected
+
+            def disconnect(self):
+                pass
+
+            def connect(self, *args):
+                calls.append(args)
+                raise OSError("Wifi Internal State Error")
+        fake = types.ModuleType("network")
+        fake.WLAN = FakeWLAN
+        fake.STA_IF = 0
+        return fake
+
+    def test_open_wifi_is_joined_without_a_password(self):
+        calls = []
+        hub = nexhub_iot.NexHubIoT("t")
+        with patch.dict(sys.modules, {"network": self._fake_network(calls)}):
+            self.assertFalse(hub.connect_wifi("KosHotspot", "", timeout_s=0))
+            self.assertFalse(hub.connect_wifi("Kos", "rightpass1", timeout_s=0))
+            self.assertLessEqual(hub.next_delay_ms, 5000)  # soon back for ensure_wifi()
+        self.assertEqual(calls, [("KosHotspot",), ("Kos", "rightpass1")])
+
+    def test_host_header_includes_an_unusual_port(self):
+        written = []
+
+        class FakeSocket:
+            def settimeout(self, _t):
+                pass
+
+            def connect(self, _a):
+                pass
+
+            def sendall(self, data):
+                written.append(data)
+
+            def recv(self, _n):
+                return b""
+
+            def close(self):
+                pass
+
+        class FakeContext:
+            def wrap_socket(self, raw, server_hostname):
+                return raw
+        for url, host in (("https://iot.example.org:8443/x", b"Host: iot.example.org:8443\r\n"),
+                          ("https://roomhub.me/x", b"Host: roomhub.me\r\n")):
+            with patch.object(nexhub_iot, "_tls_context", lambda *a: FakeContext()), \
+                    patch.object(nexhub_iot.socket, "getaddrinfo", lambda *a: [(0, 0, 0, "", ("1.2.3.4", 1))]), \
+                    patch.object(nexhub_iot.socket, "socket", FakeSocket):
+                nexhub_iot.https_request("GET", url)
+            self.assertIn(host, written[-1])
 
     def test_version_consistency_across_manifests(self):
         props = dict(

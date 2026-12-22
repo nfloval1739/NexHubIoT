@@ -1,4 +1,4 @@
-"""Raspberry Pi Pico W MicroPython example for NexHubIoT v1.3.1 (NexHub or RoomHub)."""
+"""Raspberry Pi Pico W MicroPython example for NexHubIoT v1.3.2 (NexHub or RoomHub)."""
 import time
 from machine import Pin
 from nexhub_iot import NexHubIoT, DEFAULT_ENDPOINT, ROOMHUB_ENDPOINT
@@ -9,7 +9,7 @@ led = Pin("LED", Pin.OUT)
 hub = NexHubIoT(
     "nxh_dev_REPLACE_WITH_YOUR_TOKEN",
     endpoint=DEFAULT_ENDPOINT,
-    firmware_version="1.3.0",
+    firmware_version="1.0.0",
 )
 hub.connect_wifi("YOUR_WIFI_SSID", "YOUR_WIFI_PASSWORD")
 if not hub.ensure_time():  # certificates need the real date
@@ -25,8 +25,6 @@ while True:
         hub.set("led", bool(led.value()))
         if not hub.sync():
             print("Sync failed:", hub.last_error)
-        elif hub.history_pending:
-            # More offline snapshots are waiting; flush the next batch straight away.
-            time.sleep_ms(1000)
-            continue
-    time.sleep_ms(max(hub.sync_interval_ms, hub.retry_after_ms))
+    # Normally the interval the server asked for; shorter when something is waiting,
+    # longer after errors.
+    time.sleep(hub.next_delay_ms / 1000)

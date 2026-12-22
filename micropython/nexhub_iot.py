@@ -26,7 +26,7 @@ try:
 except ImportError:
     import usocket as socket  # type: ignore
 
-__version__ = "1.3.1"
+__version__ = "1.3.2"
 
 DEFAULT_ENDPOINT = "https://my.govalid.org/api/v1/iot/sync/"
 ROOMHUB_ENDPOINT = "https://roomhub.me/api/v1/iot/sync/"
@@ -222,10 +222,16 @@ Ic2wBlX7Jz9TkHCpBB5XJ7k=
 _MICROPYTHON = hasattr(time, "ticks_ms")
 # MicroPython on ESP32/RP2040 uses 2000-01-01 as epoch; CPython uses 1970-01-01.
 _EPOCH_OFFSET = 946684800 if time.gmtime(0)[0] == 2000 else 0
-_MAX_RECENT_COMMANDS = 12
+_MAX_RECENT_COMMANDS = 24  # more than a server hands over in one reply (20)
 _MAX_HISTORY_PER_SYNC = 20
 _MAX_ACKS_PER_SYNC = 20
-_EVENT_GAP_MS = 2000  # at most one early (event) sync every 2 s
+_MAX_CHANNELS = 16  # per board (PROTOCOL.md 2.1)
+_MAX_TEXT = 160
+# Events: a few may go out 2 s apart, after that one every 5 s. RoomHub allows 20
+# syncs a minute; beyond that an ongoing alarm would be refused (HTTP 429) and go quiet.
+_EVENT_GAP_MS = 2000
+_EVENT_BURST = 5
+_EVENT_REFILL_MS = 5000
 
 
 class NexHubError(Exception):
@@ -242,6 +248,33 @@ def _ticks_diff(newer, older):
     if _MICROPYTHON:
         return time.ticks_diff(newer, older)
     return newer - older
+
+
+def _ticks_add(ticks, delta):
+    if _MICROPYTHON:
+        return time.ticks_add(ticks, delta)
+    return ticks + delta
+
+
+def _is_finite(value):
+    return value - value == 0  # False for NaN and both infinities
+
+
+def _wire_value(value):
+    """What goes into the request: a number, boolean, text of at most 160 characters or None."""
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        # NaN (a failed sensor read) is not valid JSON: one would make the server refuse the
+        # whole request. None means "no reading this time".
+        return value if _is_finite(value) else None
+    if not isinstance(value, str):
+        try:  # number types of other libraries, such as Decimal or numpy
+            number = float(value)
+            return number if _is_finite(number) else None
+        except (TypeError, ValueError):
+            value = str(value)
+    return value[:_MAX_TEXT]
 
 
 def _clock_is_set():
@@ -317,7 +350,8 @@ def https_request(method, url, body=None, headers=None, ca_pem=ROOT_CA_PEM, inse
         data = b""
         if not is_get and body is not None:
             data = body.encode("utf-8") if isinstance(body, str) else body
-        lines = ["%s %s HTTP/1.0" % (method.upper(), path), "Host: %s" % host, "Connection: close"]
+        host_header = host if port == 443 else "%s:%d" % (host, port)
+        lines = ["%s %s HTTP/1.0" % (method.upper(), path), "Host: %s" % host_header, "Connection: close"]
         if not is_get:
             lines.append("Content-Length: %d" % len(data))
         for k, v in (headers or {}).items():
@@ -395,6 +429,11 @@ class NexHubIoT:
         self._history = []
         self._history_batch = _MAX_HISTORY_PER_SYNC
         self._last_snapshot_s = 0
+        self._failures = 0
+        self._event_tokens = _EVENT_BURST
+        self._event_token_ms = 0
+        self._dispatching = False
+        self._warned_channels = False
         self._boot_sync_done = False
         self._event_pending = False
         self._ack_sync_pending = False
@@ -406,11 +445,60 @@ class NexHubIoT:
     def history_count(self):
         return len(self._history)
 
+    @property
+    def next_delay_ms(self):
+        """
+        How long to sleep before the next round of the loop. Shorter when something is
+        waiting (saved readings, results of commands, an event), longer after errors
+        (doubling up to 60 s) or when the server asked for a pause.
+        """
+        if self._wifi_down_since:
+            return min(self.sync_interval_ms, 5000)  # come back soon for ensure_wifi()
+        wait = self._wait_ms()
+        if self._failures:
+            if (self._event_pending or self._ack_sync_pending) and not self.retry_after_ms:
+                wait = min(wait, 60000, 5000 << min(self._failures - 1, 4))
+        elif self.history_pending or self._ack_sync_pending:
+            wait = min(wait, 1000)
+        elif self._event_pending:
+            wait = min(wait, _EVENT_GAP_MS)
+        if self._last_sync_ms is not None:
+            elapsed = _ticks_diff(_ticks_ms(), self._last_sync_ms)
+            if elapsed > 0:
+                wait -= elapsed
+        return max(100, wait)
+
+    def _wait_ms(self):
+        wait = self.sync_interval_ms
+        if self._failures:
+            # HTTP 429 with a time is only a request to wait, not an outage: no doubling.
+            if not (self.last_status == 429 and self.retry_after_ms):
+                wait = max(wait, min(60000, wait << min(self._failures, 4)))
+            wait = max(wait, self.retry_after_ms)
+        return wait
+
+    def _failed(self):
+        self._failures = min(self._failures + 1, 255)
+        return False
+
     def server_supports(self, feature):
         """Return True when the server announced `feature` ('events', 'history' or 'push')."""
         return feature in self.features
 
-    def connect_wifi(self, ssid, password, timeout_s=15):
+    def _join_wifi(self, wlan):
+        try:
+            wlan.disconnect()
+        except Exception:
+            pass
+        try:
+            if self._wifi_pass:
+                wlan.connect(self._wifi_ssid, self._wifi_pass)
+            else:
+                wlan.connect(self._wifi_ssid)  # network without a password
+        except OSError as exc:  # e.g. the ESP32 is still busy with an earlier attempt
+            self.last_error = "Wi-Fi: %s" % exc
+
+    def connect_wifi(self, ssid, password="", timeout_s=15):
         """Connect to Wi-Fi on MicroPython boards (no-op on CPython)."""
         self._wifi_ssid = ssid or ""
         self._wifi_pass = password or ""
@@ -421,9 +509,9 @@ class NexHubIoT:
         wlan = network.WLAN(network.STA_IF)
         wlan.active(True)
         if not wlan.isconnected():
-            wlan.connect(self._wifi_ssid, self._wifi_pass)
-            deadline = time.time() + timeout_s
-            while not wlan.isconnected() and time.time() < deadline:
+            self._join_wifi(wlan)
+            start = _ticks_ms()
+            while not wlan.isconnected() and _ticks_diff(_ticks_ms(), start) < timeout_s * 1000:
                 time.sleep(0.25)
         if wlan.isconnected():
             self._wifi_down_since = 0
@@ -440,7 +528,9 @@ class NexHubIoT:
         wlan = network.WLAN(network.STA_IF)
         wlan.active(True)
         if wlan.isconnected():
-            self._wifi_down_since = 0
+            if self._wifi_down_since:
+                self._wifi_down_since = 0
+                self._failures = 0  # back online: no need to wait any longer
             return True
         self.record_history()
         now = time.time()
@@ -448,11 +538,7 @@ class NexHubIoT:
             self._wifi_down_since = now
         if self._wifi_ssid and (now - self._wifi_down_since) >= reconnect_interval_s and (now - self._last_wifi_attempt) >= reconnect_interval_s:
             self._last_wifi_attempt = now
-            try:
-                wlan.disconnect()
-            except Exception:
-                pass
-            wlan.connect(self._wifi_ssid, self._wifi_pass)
+            self._join_wifi(wlan)
         return False
 
     def mac_address(self):
@@ -557,8 +643,11 @@ class NexHubIoT:
         return False
 
     def set(self, key, value):
-        """Buffer a sensor reading or state value for the next sync."""
+        """Buffer a sensor reading or state value for the next sync (at most 16 channels per board)."""
         self.state[key] = value
+        if len(self.state) > _MAX_CHANNELS and not self._warned_channels:
+            self._warned_channels = True
+            print("[NexHubIoT] WARNING: more than %d channels; the server may refuse the whole request." % _MAX_CHANNELS)
 
     def event(self, key, value):
         """Set a critical value and sync straight away with reason='event'."""
@@ -567,22 +656,33 @@ class NexHubIoT:
 
     def send_now(self):
         """
-        Sync straight away with reason='event', at most once every 2 s: a sooner
-        call first waits out the rest of those 2 s. Returns True when sent.
-        Otherwise (offline, or the server asked for a longer pause) the event
-        stays pending and the next sync() sends it with reason='event'.
+        Sync straight away with reason='event'. Up to 5 in a row may go out 2 s apart (a
+        sooner call first waits out the rest of those 2 s), after that one every 5 s.
+        Returns True when sent. Otherwise (offline, too many events, the server asked for
+        a pause, or called from inside a control callback) the event stays pending and
+        the next sync() sends it with reason='event'.
         """
         self._event_pending = True
-        if self._last_sync_ms is not None:
-            elapsed = _ticks_diff(_ticks_ms(), self._last_sync_ms)
-            if elapsed < self.retry_after_ms:
-                return False
-            if 0 <= elapsed < _EVENT_GAP_MS:
-                time.sleep((_EVENT_GAP_MS - elapsed) / 1000)
-        ok = self.sync(reason="event")
-        if ok:
-            self._event_pending = False
-        return ok
+        if self._dispatching:
+            return False
+        now = _ticks_ms()
+        elapsed = None if self._last_sync_ms is None else _ticks_diff(now, self._last_sync_ms)
+        if elapsed is not None and 0 <= elapsed < self.retry_after_ms:
+            return False
+        since = _ticks_diff(now, self._event_token_ms)
+        if self._event_tokens >= _EVENT_BURST or since < 0 or since >= _EVENT_BURST * _EVENT_REFILL_MS:
+            self._event_tokens = _EVENT_BURST
+            self._event_token_ms = now
+        else:
+            earned = since // _EVENT_REFILL_MS
+            self._event_tokens = min(_EVENT_BURST, self._event_tokens + earned)
+            self._event_token_ms = _ticks_add(self._event_token_ms, earned * _EVENT_REFILL_MS)
+        if self._event_tokens <= 0:
+            return False
+        self._event_tokens -= 1
+        if elapsed is not None and 0 <= elapsed < _EVENT_GAP_MS:
+            time.sleep((_EVENT_GAP_MS - elapsed) / 1000)
+        return self.sync(reason="event")
 
     def on_control(self, channel, callback):
         """Register a callback `fn(value)` for toggle, button, slider, or text commands."""
@@ -607,7 +707,7 @@ class NexHubIoT:
             return False
         snap = {}
         for k, v in self.state.items():
-            if isinstance(v, (bool, int, float)):
+            if isinstance(v, (bool, int)) or (isinstance(v, float) and _is_finite(v)):
                 snap[k] = v
         if not snap:
             return False
@@ -644,45 +744,70 @@ class NexHubIoT:
         Safe to call from both sync() responses and an MQTT push subscriber.
         """
         ran = 0
-        for cmd in commands or ():
-            cmd_id = cmd.get("id", "")
-            channel = cmd.get("channel", "")
-            if not channel:
-                continue
-            if self._already_ran(cmd_id):
-                self._queue_ack(cmd_id, True)
-                continue
-            entry = self._handlers.get(channel)
-            if entry is None:
-                self._remember_command(cmd_id)
-                self._queue_ack(cmd_id, False, "No handler registered")
-                continue
-            kind, handler = entry
-            value = cmd.get("value")
-            try:
-                if kind == "toggle":
-                    on = as_bool(value)
-                    handler(on)
-                    self.state[channel] = on
-                elif kind == "trigger":
-                    handler()
-                else:
-                    handler(value)
-                    if cmd.get("mode") != "trigger":
-                        self.state[channel] = value
-                self._remember_command(cmd_id)
-                self._queue_ack(cmd_id, True)
-                ran += 1
-            except Exception as exc:
-                self._remember_command(cmd_id)
-                self._queue_ack(cmd_id, False, str(exc)[:180])
+        if not isinstance(commands, (list, tuple)):
+            return ran
+        outer = self._dispatching
+        self._dispatching = True
+        try:
+            for cmd in commands:
+                if isinstance(cmd, dict) and self._run_command(cmd):
+                    ran += 1
+        finally:
+            self._dispatching = outer
         if self._pending_acks:
             self._ack_sync_pending = True
         return ran
 
+    def _run_command(self, cmd):
+        cmd_id = cmd.get("id", "")
+        channel = cmd.get("channel", "")
+        if not channel:
+            return False
+        if self._already_ran(cmd_id):
+            self._queue_ack(cmd_id, True)
+            return False
+        # Before running it: the callback itself may cause the same command to arrive again.
+        self._remember_command(cmd_id)
+        entry = self._handlers.get(channel)
+        if entry is None:
+            self._queue_ack(cmd_id, False, "No handler registered")
+            return False
+        kind, handler = entry
+        try:
+            if kind == "trigger":
+                handler()
+            elif cmd.get("mode") == "trigger" and kind == "raw":
+                handler(cmd.get("value"))
+            else:
+                self._apply_value(channel, kind, handler, cmd.get("value"))
+        except Exception as exc:
+            self._queue_ack(cmd_id, False, str(exc)[:180])
+            return False
+        self._queue_ack(cmd_id, True)
+        return True
+
+    def _apply_value(self, channel, kind, handler, value):
+        """
+        Record the new value, then run the callback. In this order a callback that refuses
+        the command (tank already full) can report the real value with set().
+        """
+        if kind == "toggle":
+            value = as_bool(value)
+        known = channel in self.state
+        before = self.state.get(channel)
+        self.state[channel] = value
+        try:
+            handler(value)
+        except Exception:
+            if known:
+                self.state[channel] = before
+            else:
+                self.state.pop(channel, None)
+            raise
+
     def _pack_payload(self, reason, net_override=None):
         """Returns (body, history entries sent, acks sent)."""
-        payload = {"fw": self.firmware_version, "state": self.state}
+        payload = {"fw": self.firmware_version, "state": {k: _wire_value(v) for k, v in self.state.items()}}
         if reason and reason != "interval":
             payload["reason"] = reason
         acks_sent = 0
@@ -722,12 +847,18 @@ class NexHubIoT:
         """
         Send buffered state, acks, network info and offline history; dispatch incoming commands.
         After it returns, `history_pending` is True when more saved readings are
-        waiting and it is worth calling sync() again straight away.
+        waiting and it is worth calling sync() again straight away; `next_delay_ms`
+        says how long to sleep. Inside a control callback it does nothing and returns
+        False: the result of the command goes out right after the callback instead.
         """
+        if self._dispatching:
+            self._ack_sync_pending = True
+            return False
         self.history_pending = False
         if not self.insecure and not self.ensure_time():
             self.last_error = "Waiting for network time (NTP); certificates cannot be checked without the date."
-            return False
+            self._last_sync_ms = _ticks_ms()
+            return self._failed()
 
         if reason is None:
             if not self._boot_sync_done:
@@ -753,12 +884,14 @@ class NexHubIoT:
                                       ca_pem=self.ca_pem, insecure=self.insecure)
         except NexHubError as exc:
             self.last_error = str(exc)
+            self.last_status = 0
             self.record_history()
-            return False
+            return self._failed()
         except Exception as exc:
             self.last_error = "TLS or network error (certificate check failed?): %s" % exc
+            self.last_status = 0
             self.record_history()
-            return False
+            return self._failed()
 
         self.last_status = status
         if not (200 <= status < 300):
@@ -769,7 +902,7 @@ class NexHubIoT:
                     if err_doc.get("error"):
                         self.last_error = "HTTP %d: %s" % (status, err_doc["error"])
                     if isinstance(err_doc.get("retry_after_ms"), int):
-                        self.retry_after_ms = err_doc["retry_after_ms"]
+                        self.retry_after_ms = max(0, min(3600000, err_doc["retry_after_ms"]))
             except Exception:
                 pass
             if status == 413 and history_sent > 0:
@@ -780,15 +913,12 @@ class NexHubIoT:
                     del self._history[:history_sent]
             elif status >= 500 or status < 0:
                 self.record_history()
-            return False
+            return self._failed()
 
-        try:
-            parsed = json.loads(body)
-        except ValueError:
-            self.last_error = "Bad JSON from server"
-            return False
-
+        # The server accepted the request, so what it carried is delivered, even if the
+        # reply cannot be read (cut off on the way).
         self.last_error = ""
+        self._failures = 0
         self._boot_sync_done = True
         self._event_pending = False
         del self._pending_acks[:acks_sent]  # only the ones this request carried
@@ -799,7 +929,16 @@ class NexHubIoT:
         if not self._history:
             self._history_batch = _MAX_HISTORY_PER_SYNC  # backlog sent: back to full batches
 
-        data = parsed.get("data") or {}
+        try:
+            data = json.loads(body)["data"]
+        except (ValueError, TypeError, KeyError):
+            data = None
+        if not isinstance(data, dict):
+            self.last_error = "Unexpected reply from the server"
+            return True
+        if data.get("ignored_keys"):
+            print("[NexHubIoT] The server ignored channels with an invalid name:", data["ignored_keys"])
+
         next_ms = data.get("next_sync_ms")
         if isinstance(next_ms, int) and 1000 <= next_ms <= 3600000:
             self.sync_interval_ms = next_ms
@@ -824,23 +963,30 @@ class NexHubIoT:
         # fit cannot make the board sync every second.
         self.history_pending = bool(self._history) and (history_sent > 0 or not history_known)
 
-        self.desired = data.get("desired") or {}
-        self.handle_commands(data.get("commands") or [])
+        desired = data.get("desired")
+        self.desired = desired if isinstance(desired, dict) else {}
+        self.handle_commands(data.get("commands"))
 
         if self.restore_desired and not self._desired_restored:
             self._desired_restored = True  # once per start-up, so local changes are never overridden
-            for channel, value in self.desired.items():
-                entry = self._handlers.get(channel)
-                if entry is None:
-                    continue
-                kind, handler = entry
-                if kind == "trigger":
-                    continue
-                resolved = as_bool(value) if kind == "toggle" else value
-                if self.state.get(channel) != resolved:
-                    try:
-                        handler(resolved)
-                        self.state[channel] = resolved
-                    except Exception:
-                        pass
+            self._dispatching = True
+            try:
+                self._restore_desired()
+            finally:
+                self._dispatching = False
         return True
+
+    def _restore_desired(self):
+        for channel, value in self.desired.items():
+            entry = self._handlers.get(channel)
+            if entry is None:
+                continue
+            kind, handler = entry
+            if kind == "trigger":
+                continue
+            resolved = as_bool(value) if kind == "toggle" else value
+            if self.state.get(channel) != resolved:
+                try:
+                    self._apply_value(channel, kind, handler, resolved)
+                except Exception:
+                    pass
