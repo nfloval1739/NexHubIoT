@@ -1,6 +1,6 @@
 {
   "name": "NexHubIoT",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Connect ESP32, ESP8266, Arduino UNO R4 WiFi, and Raspberry Pi Pico W to NexHub and RoomHub over verified HTTPS, with optional instant MQTT push, offline history and a phone Wi-Fi setup page.",
   "keywords": ["iot", "nexhub", "roomhub", "esp32", "esp8266", "pico-w", "uno-r4", "telemetry", "remote-control", "mqtt"],
   "repository": {

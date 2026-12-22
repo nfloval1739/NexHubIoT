@@ -118,6 +118,7 @@ void NexHubIoT::forgetSettings() {
 #endif
   _wifiSsid = "";
   _wifiPass = "";
+  _token = _defaultToken;  // the saved token is gone from memory too
   _log("Saved Wi-Fi and token cleared");
 }
 
@@ -134,6 +135,7 @@ bool NexHubIoT::beginWithSetup(const char* apName, const char* apPassword, uint3
   _apName = (apName && apName[0]) ? String(apName) : String("NexHub-Setup");
   _apPassword = apPassword ? String(apPassword) : String("");
   _setupConfigured = true;
+  _setupPasswordWarned = false;
 
   bool buttonHeld = false;
   if (_setupPin >= 0) {
@@ -184,9 +186,31 @@ void NexHubIoT::_openSetup(bool required) {
     return;
   }
 
+  // WPA2 needs 8-63 characters. A wrong length is refused instead of opening an
+  // unprotected network that anyone nearby could use to change Wi-Fi and token.
+  if (_apPassword.length() > 0 && (_apPassword.length() < 8 || _apPassword.length() > 63)) {
+    if (!_setupPasswordWarned) {
+      _setupPasswordWarned = true;
+      Serial.println("[NexHubIoT] Setup page NOT opened: the setup Wi-Fi password must be 8-63 characters.");
+    }
+    return;
+  }
+  if (_apPassword.length() == 0 && !_setupPasswordWarned) {
+    _setupPasswordWarned = true;
+    Serial.println("[NexHubIoT] WARNING: the setup Wi-Fi has no password; anyone nearby can change this board's Wi-Fi and token.");
+  }
+
   // Scan nearby Wi-Fi networks before enabling AP (essential on RP2040).
   _scanOptions = "";
   WiFi.mode(WIFI_STA);
+#if defined(ESP32) || defined(ESP8266)
+  // Stop the chip's own reconnecting: it blocks the scan and keeps moving the
+  // radio off the setup network's channel. loop() retries the saved Wi-Fi instead.
+  // Leaving the network also keeps a page opened by startSetup() from closing at once.
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect();
+  delay(100);
+#endif
   int found = WiFi.scanNetworks();
   if (found > 0) {
     // Pick up to 15 unique SSIDs sorted by strongest signal.
@@ -233,12 +257,7 @@ void NexHubIoT::_openSetup(bool required) {
   WiFi.scanDelete();
 #endif
 
-  const char* apPassPtr = nullptr;
-  if (_apPassword.length() >= 8 && _apPassword.length() <= 63) {
-    apPassPtr = _apPassword.c_str();
-  } else if (_apPassword.length() > 0) {
-    _log("Setup AP password must be 8-63 characters; opening without password");
-  }
+  const char* apPassPtr = _apPassword.length() > 0 ? _apPassword.c_str() : nullptr;
 
 #if defined(ARDUINO_ARCH_RP2040)
   WiFi.mode(WIFI_AP);
@@ -285,6 +304,9 @@ void NexHubIoT::_closeSetup() {
   }
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
+#if defined(ESP32) || defined(ESP8266)
+  WiFi.setAutoReconnect(true);
+#endif
   _setupActive = false;
   _setupSaved = false;
   _setupSavedAtMs = 0;
@@ -333,6 +355,7 @@ void NexHubIoT::_handleSetupPage() {
   String host = htmlEscape(endpointHost(_endpoint));
   String curSsid = htmlEscape(_wifiSsid);
   bool hasToken = _token.length() > 0;
+  bool hasPass = _wifiSsid.length() > 0 && _wifiPass.length() > 0;
 
   String html;
   html.reserve(2400);
@@ -363,7 +386,13 @@ void NexHubIoT::_handleSetupPage() {
   html += "<input id=\"ssid\" name=\"ssid\" maxlength=\"32\" required value=\"" + curSsid + "\" placeholder=\"Wi-Fi network name\">";
 
   html += "<label for=\"pass\">Wi-Fi password</label>";
-  html += "<input id=\"pass\" name=\"pass\" type=\"password\" maxlength=\"64\" placeholder=\"Leave blank for open Wi-Fi\">";
+  html += "<input id=\"pass\" name=\"pass\" type=\"password\" maxlength=\"64\" placeholder=\"";
+  html += hasPass ? "Leave blank to keep the current password" : "Leave blank for open Wi-Fi";
+  html += "\">";
+  if (hasPass) {
+    html += "<div class=\"hint\">Blank keeps the saved password for <b>" + curSsid + "</b>.</div>";
+    html += "<label style=\"font-weight:400\"><input type=\"checkbox\" name=\"open\" value=\"1\" style=\"width:auto\"> This network has no password</label>";
+  }
 
   html += "<label for=\"token\">Device token</label>";
   html += "<input id=\"token\" name=\"token\" maxlength=\"96\"";
@@ -393,6 +422,11 @@ void NexHubIoT::_handleSetupSave() {
 
   if (token.length() == 0 && _token.length() > 0) {
     token = _token;
+  }
+  // Same network and no new password typed: keep the saved one, so changing only
+  // the token does not wipe the Wi-Fi password (unless "no password" is ticked).
+  if (pass.length() == 0 && ssid == _wifiSsid && _wifiPass.length() > 0 && _web->arg("open") != "1") {
+    pass = _wifiPass;
   }
 
   if (ssid.length() == 0 || ssid.length() > 32) {

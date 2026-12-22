@@ -16,6 +16,7 @@ static const uint32_t NEXHUB_IOT_FOLLOW_UP_GAP_MS = 1000;
 
 NexHubIoT::NexHubIoT(const char* deviceToken, const char* endpoint)
     : _token(deviceToken ? deviceToken : ""),
+      _defaultToken(deviceToken ? deviceToken : ""),
       _endpoint(endpoint && endpoint[0] ? endpoint : NEXHUB_IOT_DEFAULT_ENDPOINT) {
 #if NEXHUB_IOT_HAS_PUSH
   _mqtt.setClient(_pushTls);
@@ -138,6 +139,40 @@ const char* NexHubIoT::defaultRootCA() {
 
 bool NexHubIoT::timeIsSet() const {
   return time(nullptr) > NEXHUB_IOT_MIN_VALID_TIME;
+}
+
+// The board's clock when it is set (NTP); otherwise the server's clock from the
+// last successful sync plus the time since. The UNO R4 WiFi never sets its own
+// clock, so this is how it timestamps offline history.
+uint32_t NexHubIoT::_unixTime() const {
+  time_t now = time(nullptr);
+  if (now > NEXHUB_IOT_MIN_VALID_TIME) return static_cast<uint32_t>(now);
+  if (_serverTime > static_cast<uint32_t>(NEXHUB_IOT_MIN_VALID_TIME)) {
+    return _serverTime + (millis() - _serverTimeAtMs) / 1000UL;
+  }
+  return 0;
+}
+
+void NexHubIoT::_noteFailure() {
+  if (_consecutiveFailures < 255) _consecutiveFailures++;  // never wraps back to 0
+}
+
+// Error replies (PROTOCOL.md §2.4) carry a readable message and, for HTTP 429,
+// how long to wait.
+void NexHubIoT::_readErrorBody(const String& body) {
+  _retryAfterMs = 0;
+  if (body.length() == 0 || body.length() > 2048) return;
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return;
+  const char* msg = doc["error"] | "";
+  if (msg[0]) {
+    String text = msg;
+    if (text.length() > 120) text = text.substring(0, 120);
+    _lastError = "HTTP " + String(_lastHttpStatus) + ": " + text;
+  }
+  uint32_t retry = doc["retry_after_ms"] | 0UL;
+  if (retry > 3600000UL) retry = 3600000UL;
+  _retryAfterMs = retry;
 }
 
 // Certificates are only valid between two dates, so TLS needs the real time.
@@ -482,10 +517,19 @@ void NexHubIoT::loop() {
   #endif
 #endif
     // Non-blocking auto-reconnect when Wi-Fi drops.
+    uint32_t retryEvery = _wifiReconnectIntervalMs;
+#if NEXHUB_IOT_HAS_SETUP && (defined(ESP32) || defined(ESP8266))
+    if (_setupActive) {
+      // Each attempt moves the radio off the setup network's channel, which can
+      // drop the phone from the page: never while a phone is connected, and rarely otherwise.
+      if (WiFi.softAPgetStationNum() > 0) return;
+      if (retryEvery < 120000) retryEvery = 120000;
+    }
+#endif
     if (
       _wifiSsid.length() > 0 &&
-      (now - _wifiDisconnectedSinceMs) >= _wifiReconnectIntervalMs &&
-      (_lastWifiAttemptMs == 0 || (now - _lastWifiAttemptMs) >= _wifiReconnectIntervalMs)
+      (now - _wifiDisconnectedSinceMs) >= retryEvery &&
+      (_lastWifiAttemptMs == 0 || (now - _lastWifiAttemptMs) >= retryEvery)
     ) {
       _lastWifiAttemptMs = now ? now : 1;
       _log("Reconnecting Wi-Fi...");
@@ -508,12 +552,16 @@ void NexHubIoT::loop() {
   _pushLoop(now);
 #endif
 
-  // Exponential back-off up to 60s on repeated HTTP errors.
+  // Exponential back-off up to 60 s on repeated errors, but never faster than the
+  // normal interval (a server that slowed a board down must not get more requests
+  // when it fails) and never sooner than the server's retry_after_ms.
   uint32_t backoff = _syncIntervalMs;
   if (_consecutiveFailures > 0) {
     uint8_t shift = _consecutiveFailures > 4 ? 4 : _consecutiveFailures;
-    backoff = _syncIntervalMs << shift;
-    if (backoff > 60000) backoff = 60000;
+    uint32_t grown = _syncIntervalMs << shift;
+    if (grown > 60000) grown = 60000;
+    if (grown > backoff) backoff = grown;
+    if (_retryAfterMs > backoff) backoff = _retryAfterMs;
   }
 
   uint32_t sinceLast = now - _lastSyncMs;
@@ -543,7 +591,12 @@ String NexHubIoT::_pingUrl() const {
   if (_endpoint.endsWith("/sync")) {
     return _endpoint.substring(0, _endpoint.length() - 5) + "/ping";
   }
-  return String("https://my.govalid.org/api/v1/iot/ping/");
+  // Any other endpoint: stay on the same server, so the token never goes to another host.
+  int schemeEnd = _endpoint.indexOf("://");
+  int hostStart = schemeEnd >= 0 ? schemeEnd + 3 : 0;
+  int slash = _endpoint.indexOf('/', hostStart);
+  String origin = slash >= 0 ? _endpoint.substring(0, slash) : _endpoint;
+  return origin + "/api/v1/iot/ping/";
 }
 
 String NexHubIoT::_clientHeader() const {
@@ -635,10 +688,11 @@ bool NexHubIoT::_sync(const char* reason) {
     return false;
   }
   if (!_insecureTls && !_ensureTime()) {
-    _consecutiveFailures++;
+    _noteFailure();
     return false;
   }
 
+  const bool historyKnown = (_features & FEATURE_HISTORY) != 0;  // before this reply updates it
   JsonDocument reqDoc;
   reqDoc["fw"] = _fwVersion;
   if (reason && strcmp(reason, "interval") != 0) reqDoc["reason"] = reason;
@@ -674,20 +728,30 @@ bool NexHubIoT::_sync(const char* reason) {
 
   String response;
   if (!_postJson(body, response)) {
-    _consecutiveFailures++;
+    _noteFailure();
     // A 4xx answer means the server is there (wrong token, bad value): only network trouble and 5xx keep history.
     _serverReachable = (_lastHttpStatus >= 400 && _lastHttpStatus < 500);
-    if (_lastHttpStatus == 413 && historySent > 0 && _historyBatch > 1) {
-      _historyBatch = _historyBatch / 2;
+    _retryAfterMs = 0;
+    if (_lastHttpStatus > 0) _readErrorBody(response);
+    if (_lastHttpStatus == 413 && historySent > 0) {
+      if (_historyBatch > 1) {
+        _historyBatch = _historyBatch / 2;
+      } else {
+        // The server refuses even one saved reading, so it never will take it.
+        _log("Server refused a saved reading as too large; dropping it");
+        _dropHistory(historySent);
+      }
     }
     return false;
   }
   _consecutiveFailures = 0;
+  _retryAfterMs = 0;
   _ackCount = 0;
   _lastError = "";
   _serverReachable = true;
   _lastSnapshotMs = 0;
   if (historySent > 0) _dropHistory(historySent);
+  if (_historyCount == 0) _historyBatch = 20;  // backlog sent: back to full batches
 
   JsonDocument resDoc;
   DeserializationError err = deserializeJson(resDoc, response);
@@ -699,6 +763,12 @@ bool NexHubIoT::_sync(const char* reason) {
   JsonObjectConst data = resDoc["data"];
   if (data.isNull()) return true;
 
+  uint32_t serverTime = data["server_time"] | 0UL;
+  if (serverTime > static_cast<uint32_t>(NEXHUB_IOT_MIN_VALID_TIME)) {
+    _serverTime = serverTime;
+    _serverTimeAtMs = millis();
+  }
+
   uint32_t nextMs = data["next_sync_ms"] | _syncIntervalMs;
   if (nextMs >= 1000 && nextMs <= 3600000) {
     _syncIntervalMs = nextMs;
@@ -707,7 +777,11 @@ bool NexHubIoT::_sync(const char* reason) {
 
   if (_historyCount > 0) {
     if (_features & FEATURE_HISTORY) {
-      _ackSyncPending = true;  // more saved readings: send the next part soon
+      // More saved readings: send the next part soon, but only when this request
+      // carried some (or did not yet know the server takes them). Otherwise they
+      // wait for the normal interval, so a backlog that does not fit cannot make
+      // the board sync every second.
+      if (historySent > 0 || !historyKnown) _ackSyncPending = true;
     } else {
       _log("Server does not take offline history; dropping " + String(_historyCount) + " saved readings");
       _dropHistory(_historyCount);
@@ -772,6 +846,7 @@ bool NexHubIoT::_httpRequest(const char* method, const String& urlIn, const Stri
     Serial.println("[NexHubIoT] WARNING: certificate check is OFF (setInsecureTLS). Use only for local testing.");
   }
   bool isGet = (method && strcmp(method, "GET") == 0);
+  responseOut = "";
 
 #if defined(ESP32)
   WiFiClientSecure client;
@@ -796,6 +871,9 @@ bool NexHubIoT::_httpRequest(const char* method, const String& urlIn, const Stri
     responseOut = http.getString();
     http.end();
     return true;
+  }
+  if (_lastHttpStatus > 0) {
+    responseOut = http.getString();  // error replies carry a message and retry_after_ms
   }
   if (_lastHttpStatus < 0) {
     char buf[96] = {0};
@@ -832,6 +910,9 @@ bool NexHubIoT::_httpRequest(const char* method, const String& urlIn, const Stri
     http.end();
     return true;
   }
+  if (_lastHttpStatus > 0) {
+    responseOut = http.getString();  // error replies carry a message and retry_after_ms
+  }
   if (_lastHttpStatus < 0) {
     char buf[96] = {0};
     int code = client.getLastSSLError(buf, sizeof(buf));
@@ -849,12 +930,20 @@ bool NexHubIoT::_httpRequest(const char* method, const String& urlIn, const Stri
   String url = urlIn;
   if (url.startsWith("https://")) url.remove(0, 8);
   int slashIdx = url.indexOf('/');
-  String host = slashIdx >= 0 ? url.substring(0, slashIdx) : url;
+  String hostHeader = slashIdx >= 0 ? url.substring(0, slashIdx) : url;
   String path = slashIdx >= 0 ? url.substring(slashIdx) : "/";
+  String host = hostHeader;
+  uint16_t port = 443;
+  int colonIdx = host.indexOf(':');
+  if (colonIdx >= 0) {
+    long p = host.substring(colonIdx + 1).toInt();
+    if (p > 0 && p <= 65535) port = static_cast<uint16_t>(p);
+    host = host.substring(0, colonIdx);
+  }
 
   WiFiSSLClient client;
   if (_caCert && !_insecureTls) client.setCACert(_caCert);
-  if (!client.connect(host.c_str(), 443)) {
+  if (!client.connect(host.c_str(), port)) {
     _lastHttpStatus = -1;
     _lastError = "TLS connection failed (certificate or network)";
     _log(_lastError);
@@ -862,7 +951,7 @@ bool NexHubIoT::_httpRequest(const char* method, const String& urlIn, const Stri
   }
   // HTTP/1.0 so the reply is never chunked (this parser reads a plain body).
   client.print(String(isGet ? "GET " : "POST ") + path + " HTTP/1.0\r\n");
-  client.print("Host: " + host + "\r\n");
+  client.print("Host: " + hostHeader + "\r\n");
   client.print("Authorization: Bearer " + _token + "\r\n");
   client.print("X-NexHub-Client: " + _clientHeader() + "\r\n");
   if (!isGet) {
@@ -881,10 +970,12 @@ bool NexHubIoT::_httpRequest(const char* method, const String& urlIn, const Stri
   int sp1 = statusLine.indexOf(' ');
   _lastHttpStatus = sp1 > 0 ? statusLine.substring(sp1 + 1, sp1 + 4).toInt() : -1;
 
-  // Skip headers
-  while (client.connected()) {
+  // Skip headers. The server may already have closed the connection (HTTP/1.0,
+  // Connection: close) with the reply still buffered, so keep reading what is there.
+  while (client.connected() || client.available()) {
     String line = client.readStringUntil('\n');
     if (line == "\r" || line.length() == 0) break;
+    if ((millis() - start) > 15000) break;
   }
   responseOut = "";
   while (client.connected() || client.available()) {
@@ -892,6 +983,7 @@ bool NexHubIoT::_httpRequest(const char* method, const String& urlIn, const Stri
     if ((millis() - start) > 15000) break;
   }
   client.stop();
+  if (_lastHttpStatus == 0) _lastHttpStatus = -1;  // no status line (timed out)
   bool ok = (_lastHttpStatus >= 200 && _lastHttpStatus < 300);
   if (!ok) {
     _lastError = "HTTP " + String(_lastHttpStatus);
