@@ -6,7 +6,7 @@
 #include <functional>
 #include <time.h>
 
-#define NEXHUB_IOT_VERSION "1.3.0"
+#define NEXHUB_IOT_VERSION "1.3.1"
 
 #if defined(ESP32)
   #include <WiFi.h>
@@ -190,6 +190,8 @@ public:
   // timestamped copy of the number and on/off values every `intervalMs`
   // (default 60 s, 0 = off) and uploads it once the server is back, if the
   // server supports it. Up to NEXHUB_IOT_HISTORY_SIZE copies; the oldest go first.
+  // Readings need the real date: from NTP, or (UNO R4 WiFi) from the server's
+  // clock after the first successful sync.
   void setHistoryInterval(uint32_t intervalMs);
   uint8_t historyCount() const { return _historyCount; }
 
@@ -216,8 +218,11 @@ public:
 
 #if NEXHUB_IOT_HAS_SETUP
   // Start Wi-Fi from saved settings, or open the setup page when there are none.
-  // apPassword (8+ characters) protects the setup network. Returns true when
-  // Wi-Fi is connected; otherwise keep calling loop(), which runs the page.
+  // apPassword (8-63 characters) protects the setup network; use a different one
+  // for each site. A password of the wrong length is refused (the page does not
+  // open) rather than opening an unprotected network. "" opens an unprotected
+  // network on purpose (not recommended). Returns true when Wi-Fi is connected;
+  // otherwise keep calling loop(), which runs the page.
   bool beginWithSetup(const char* apName, const char* apPassword, uint32_t connectTimeoutMs = 20000);
   // Open the setup page now (for example from a button in your sketch).
   void startSetup();
@@ -226,7 +231,8 @@ public:
   void setSetupButton(int8_t pin, bool activeLow = true);
   // Open the setup page by itself when Wi-Fi has been down this long (default 10 min, 0 = never).
   void setSetupFallback(uint32_t afterMs);
-  // Erase the Wi-Fi and token saved by the setup page.
+  // Erase the Wi-Fi and token saved by the setup page (the board goes back to
+  // the token given to the constructor, if any).
   void forgetSettings();
 #endif
 
@@ -281,6 +287,7 @@ private:
   };
 
   String _token;
+  String _defaultToken;  // the constructor's token, restored by forgetSettings()
   String _endpoint;
   String _fwVersion = "1.0.0";
   String _wifiSsid;
@@ -311,8 +318,11 @@ private:
   WiFiChangeHandler _wifiChangeCb;
   int8_t   _statusLedPin = -1;
   bool     _statusLedActiveHigh = true;
-  uint8_t  _consecutiveFailures = 0;
+  uint8_t  _consecutiveFailures = 0;  // capped at 255
   int      _lastHttpStatus = 0;
+  uint32_t _retryAfterMs = 0;         // from the server's last error reply (HTTP 429)
+  uint32_t _serverTime = 0;           // server_time from the last successful sync
+  uint32_t _serverTimeAtMs = 0;       // millis() when it arrived
 
   // Server capabilities learnt from the last successful sync (PROTOCOL.md §2.2).
   uint8_t  _features = 0;
@@ -389,6 +399,7 @@ private:
   bool     _setupPinActiveLow = true;
   bool     _setupSaved = false;
   uint32_t _setupSavedAtMs = 0;
+  bool     _setupPasswordWarned = false;
   bool     _loadSettings(SavedSettings& out);
   bool     _storeSettings(const SavedSettings& in);
   static uint32_t _settingsChecksum(const SavedSettings& s);
@@ -409,6 +420,9 @@ private:
   void _applyDesiredState(JsonObjectConst desired);
   void _readServerInfo(JsonObjectConst data);
   bool _sync(const char* reason);
+  void _noteFailure();
+  void _readErrorBody(const String& body);
+  uint32_t _unixTime() const;  // real Unix seconds, or 0 when the date is unknown
   void _snapshotHistory(uint32_t now);
   uint8_t _addHistory(JsonDocument& doc, size_t budget);
   void _dropHistory(uint8_t count);

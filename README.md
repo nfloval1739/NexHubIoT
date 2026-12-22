@@ -22,7 +22,7 @@ Classic 8-bit boards without Wi-Fi/TLS (such as the Arduino UNO R3) are not supp
 ## Installation
 
 ### Arduino IDE
-1. Download `NexHubIoT-1.3.0.zip` from the [GitHub Releases](https://github.com/nfloval1739/NexHubIoT/releases) page (or from your RoomHub/NexHub dashboard) and install it via **Sketch → Include Library → Add .ZIP Library…**.
+1. Download `NexHubIoT-1.3.1.zip` from the [GitHub Releases](https://github.com/nfloval1739/NexHubIoT/releases) page (or from your RoomHub/NexHub dashboard) and install it via **Sketch → Include Library → Add .ZIP Library…**.
 2. Install **ArduinoJson** (version 7 or newer) from the Library Manager.
 3. Optional — for sub-second commands over MQTT push (ESP32 and Pico W): install **PubSubClient** (`>= 2.8`) and add `#include <PubSubClient.h>` **above** `#include <NexHubIoT.h>`.
 4. ESP32: the HTTPS + setup stack is large. If the sketch does not fit in the default 1.25 MB partition, select **Tools → Partition Scheme → Huge APP**. You can also define `NEXHUB_IOT_DISABLE_SETUP` or `NEXHUB_IOT_DISABLE_PUSH` before including `NexHubIoT.h` to omit features you do not need.
@@ -31,7 +31,7 @@ Classic 8-bit boards without Wi-Fi/TLS (such as the Arduino UNO R3) are not supp
 ```ini
 lib_deps =
   bblanchon/ArduinoJson@^7.0.0
-  https://github.com/nfloval1739/NexHubIoT.git#v1.3.0
+  https://github.com/nfloval1739/NexHubIoT.git#v1.3.1
   ; Optional for instant MQTT push on ESP32 / Pico W:
   ; knolleary/PubSubClient@^2.8
 ```
@@ -97,7 +97,7 @@ if (smokePpm > 250.0f) {
 ```
 
 ### Offline history
-While Wi-Fi or the server is unreachable, the board stores timestamped snapshots of numeric and boolean channels every 60 s (configurable via `hub.setHistoryInterval(ms)`, `0` to disable; up to 24 snapshots, or 6 on UNO R4). Once the server reconnects and advertises `"history"`, snapshots upload oldest-first within the server's `max_body` limit.
+While Wi-Fi or the server is unreachable, the board stores timestamped snapshots of numeric and boolean channels every 60 s (configurable via `hub.setHistoryInterval(ms)`, `0` to disable; up to 24 snapshots, or 6 on UNO R4). Once the server reconnects and advertises `"history"`, snapshots upload oldest-first within the server's `max_body` limit. A snapshot too large to ever fit in `max_body` is dropped rather than retried for ever. The UNO R4 WiFi has no NTP clock, so it timestamps snapshots with the server's clock and starts saving them after its first successful sync.
 
 ### Instant commands over MQTT push (ESP32 & Pico W)
 Include `<PubSubClient.h>` **above** `<NexHubIoT.h>`. Whenever the server advertises `push.mqtt` in a sync response (as RoomHub does when MQTT is active), the board maintains a verified TLS MQTT connection automatically, runs pushed commands immediately (at most once, deduplicated with HTTP sync), and sends an immediate `ack` sync. Disable at runtime with `hub.setPushEnabled(false)` or at compile time with `#define NEXHUB_IOT_DISABLE_PUSH`.
@@ -110,10 +110,12 @@ NexHubIoT hub("", NEXHUB_IOT_ROOMHUB_ENDPOINT);
 void setup() {
   hub.setSetupButton(0, true);      // hold BOOT/FLASH at start-up to open setup
   hub.setSetupFallback(600000);     // reopen automatically after 10 min offline
-  hub.beginWithSetup("RoomHub-Sensor", "roomhub123");
+  hub.beginWithSetup("RoomHub-Sensor", "change-this-password");  // 8-63 characters, different per site
 }
 ```
-The board opens a WPA2 access point with a captive portal showing nearby Wi-Fi networks, the board's MAC address (useful for MikroTik hotspot whitelisting), and fields for Wi-Fi SSID, password, and device token. Leaving the token blank preserves the previously saved token when updating only the Wi-Fi password. Call `hub.forgetSettings()` to erase stored credentials.
+The setup password must be 8–63 characters. A password of the wrong length is refused (the page does not open) instead of opening an unprotected network. Use a different password for each site: anyone who knows it can change the board's Wi-Fi and token while the page is open.
+
+The board opens a WPA2 access point with a captive portal showing nearby Wi-Fi networks, the board's MAC address (useful for MikroTik hotspot whitelisting), and fields for Wi-Fi SSID, password, and device token. Leaving the token blank preserves the previously saved token when updating only the Wi-Fi password, and leaving the password blank for the same network keeps the saved password when updating only the token. Call `hub.forgetSettings()` to erase stored credentials.
 
 ### Wi-Fi auto-reconnect, network diagnostics & status LED
 Call `hub.loop()` on every pass of Arduino `loop()`:
@@ -138,10 +140,13 @@ while True:
         hub.set("water_level_pct", 82.5)
         if not hub.sync():
             print("Sync failed:", hub.last_error)
-    time.sleep_ms(hub.sync_interval_ms)
+        elif hub.history_pending:
+            time.sleep_ms(1000)  # more offline snapshots waiting: send the next batch soon
+            continue
+    time.sleep_ms(max(hub.sync_interval_ms, hub.retry_after_ms))
 ```
 
-MicroPython v1.3 also supports `hub.event(key, value)`, `hub.send_now()`, `hub.record_history()`, `hub.handle_commands(cmds)`, `hub.server_supports(feature)`, `hub.push_config`, `hub.mac_address()`, and `hub.ping()`.
+MicroPython v1.3 also supports `hub.event(key, value)`, `hub.send_now()`, `hub.record_history()`, `hub.handle_commands(cmds)`, `hub.server_supports(feature)`, `hub.push_config`, `hub.history_pending`, `hub.retry_after_ms`, `hub.mac_address()`, and `hub.ping()`. `event()` / `send_now()` sync at most once every 2 s; a sooner call waits out the rest of the 2 s first. If the board is offline or the server asked for a longer pause, they return `False` and the event goes with the next `sync()`.
 
 ## Security (TLS)
 
@@ -163,8 +168,8 @@ On start-up the library applies, once, the switch/slider/text values last set fr
 | `Waiting for network time (NTP)…` | The network blocks NTP. Try another network or `setTimeServers(...)`. |
 | `TLS failed (certificate or network)…` | Check the endpoint address. Networks that intercept HTTPS break verification. |
 | `HTTP 401` | TLS works, but the token is wrong or was rotated. Issue a new token on the device page. |
-| `HTTP 413` | Offline history batch was too large; the library halves the batch automatically. |
-| `HTTP 429` | Syncing faster than allowed; the library backs off automatically. |
+| `HTTP 413` | Offline history batch was too large; the library halves the batch automatically (and drops a single snapshot the server can never accept). |
+| `HTTP 429` | Syncing faster than allowed; the library backs off and waits at least the server's `retry_after_ms`. |
 
 ## Wire protocol
 

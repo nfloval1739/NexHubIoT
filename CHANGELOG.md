@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.3.1 (December 2026)
+
+Bug fixes; no API removed. Sketches written for 1.3.0 build unchanged.
+
+- **Offline history no longer causes a sync storm** (C++ and MicroPython). A saved reading too large to ever fit in the server's `max_body` used to stay queued for ever and make the board sync every second. It is now dropped (but kept when only pending acknowledgements left no room), and a follow-up sync is only scheduled when the last request actually carried history. A single reading the server still refuses with HTTP 413 is dropped too. The batch size returns to 20 once the backlog is sent (it used to stay halved until reboot).
+- **Back-off never retries faster than the normal interval.** A board the server had slowed to more than 60 s used to retry *every 60 s* during an outage.
+- **HTTP 429 `retry_after_ms` is honoured** in C++, and error messages from the server are shown in `lastError()` (`HTTP 429: …`).
+- **UNO R4 WiFi offline history now works.** The board has no NTP clock, so snapshots are timestamped from the server's `server_time` (recorded on every sync).
+- **UNO R4 WiFi reply parsing**: a reply already buffered when the server closed the connection is no longer misread (headers ended up in the body and commands were lost). Endpoints with an explicit port now work.
+- **Setup page security**: a setup password of the wrong length (not 8–63 characters) is refused instead of silently opening an unprotected network. An empty password still opens an open network on purpose but prints a warning. The examples no longer share one public password.
+- **Setup page**: leaving the password blank for the same network keeps the saved password, so changing only the token no longer wipes it (a "no password" tick box is offered for open networks). While a phone is connected to the setup network, the board no longer retries the old Wi-Fi (which changed the radio channel and dropped the phone); otherwise it retries every 2 minutes. The ESP32/ESP8266's own auto-reconnect is paused too while the page is open.
+- **`startSetup()` while Wi-Fi is connected** (ESP32/ESP8266) no longer closes the page again straight away.
+- **`ping()` stays on the configured server.** An endpoint not ending in `/sync/` used to fall back to `my.govalid.org` and send it the device token.
+- `forgetSettings()` also forgets the saved token in memory (falls back to the constructor's token).
+- The failure counter is capped at 255 instead of wrapping to 0 after about 4 hours of outage.
+- **MicroPython**: more than 20 pending acknowledgements are carried over to the next sync instead of being lost; `event()` / `send_now()` sync at most once every 2 s, as documented (a sooner call waits up to 2 s, so an alarm is never held back until the next interval), and leave the event pending while the server's `retry_after_ms` runs; `ping()` stays on the configured server; new `history_pending` tells a loop when to send the next history batch straight away (used by `example_pico_w.py`).
+
 ## 1.3.0 (December 2026)
 
 - **Shared NexHub / RoomHub Protocol v1.3** ([PROTOCOL.md](PROTOCOL.md)):

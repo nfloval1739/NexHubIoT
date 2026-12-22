@@ -29,8 +29,10 @@ void setup() {
   hub.setSetupFallback(600000);                // reopen setup after 10 min offline
   hub.setStatusLed(STATUS_LED_PIN);
 
-  // WPA2 password for the temporary setup network (must be at least 8 characters).
-  hub.beginWithSetup("RoomHub-Sensor", "roomhub123");
+  // WPA2 password for the temporary setup network: 8-63 characters, and a
+  // different one for each site (anyone who knows it can change Wi-Fi and token
+  // while the page is open). A wrong length keeps the page closed.
+  hub.beginWithSetup("RoomHub-Sensor", "change-this-password");
 
   hub.onToggle("power", [](bool on) {
     Serial.print("Relay -> ");

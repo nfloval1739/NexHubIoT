@@ -26,7 +26,7 @@ try:
 except ImportError:
     import usocket as socket  # type: ignore
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 DEFAULT_ENDPOINT = "https://my.govalid.org/api/v1/iot/sync/"
 ROOMHUB_ENDPOINT = "https://roomhub.me/api/v1/iot/sync/"
@@ -224,10 +224,24 @@ _MICROPYTHON = hasattr(time, "ticks_ms")
 _EPOCH_OFFSET = 946684800 if time.gmtime(0)[0] == 2000 else 0
 _MAX_RECENT_COMMANDS = 12
 _MAX_HISTORY_PER_SYNC = 20
+_MAX_ACKS_PER_SYNC = 20
+_EVENT_GAP_MS = 2000  # at most one early (event) sync every 2 s
 
 
 class NexHubError(Exception):
     pass
+
+
+def _ticks_ms():
+    if _MICROPYTHON:
+        return time.ticks_ms()
+    return int(time.monotonic() * 1000)
+
+
+def _ticks_diff(newer, older):
+    if _MICROPYTHON:
+        return time.ticks_diff(newer, older)
+    return newer - older
 
 
 def _clock_is_set():
@@ -369,6 +383,8 @@ class NexHubIoT:
         self.last_status = 0
         self.last_latency_ms = 0
         self.retry_after_ms = 0
+        self.history_pending = False
+        self._last_sync_ms = None
         self._wifi_ssid = ""
         self._wifi_pass = ""
         self._wifi_down_since = 0
@@ -484,7 +500,12 @@ class NexHubIoT:
             return self.endpoint[:-6] + "/ping/"
         if self.endpoint.endswith("/sync"):
             return self.endpoint[:-5] + "/ping"
-        return "https://my.govalid.org/api/v1/iot/ping/"
+        # Any other endpoint: stay on the same server, so the token never goes to another host.
+        scheme_end = self.endpoint.find("://")
+        host_start = scheme_end + 3 if scheme_end >= 0 else 0
+        slash = self.endpoint.find("/", host_start)
+        origin = self.endpoint if slash < 0 else self.endpoint[:slash]
+        return origin + "/api/v1/iot/ping/"
 
     def ping(self):
         """Verify TLS connection and token against /api/v1/iot/ping/ without changing sensor state."""
@@ -545,8 +566,19 @@ class NexHubIoT:
         return self.send_now()
 
     def send_now(self):
-        """Sync immediately with reason='event'; stays pending if offline."""
+        """
+        Sync straight away with reason='event', at most once every 2 s: a sooner
+        call first waits out the rest of those 2 s. Returns True when sent.
+        Otherwise (offline, or the server asked for a longer pause) the event
+        stays pending and the next sync() sends it with reason='event'.
+        """
         self._event_pending = True
+        if self._last_sync_ms is not None:
+            elapsed = _ticks_diff(_ticks_ms(), self._last_sync_ms)
+            if elapsed < self.retry_after_ms:
+                return False
+            if 0 <= elapsed < _EVENT_GAP_MS:
+                time.sleep((_EVENT_GAP_MS - elapsed) / 1000)
         ok = self.sync(reason="event")
         if ok:
             self._event_pending = False
@@ -649,11 +681,14 @@ class NexHubIoT:
         return ran
 
     def _pack_payload(self, reason, net_override=None):
+        """Returns (body, history entries sent, acks sent)."""
         payload = {"fw": self.firmware_version, "state": self.state}
         if reason and reason != "interval":
             payload["reason"] = reason
+        acks_sent = 0
         if self._pending_acks:
-            payload["acks"] = self._pending_acks[:20]
+            payload["acks"] = self._pending_acks[:_MAX_ACKS_PER_SYNC]
+            acks_sent = len(payload["acks"])
         net = net_override if net_override is not None else self._collect_network()
         if net:
             payload["net"] = net
@@ -661,23 +696,35 @@ class NexHubIoT:
         history_sent = 0
         if self.server_supports("history") and self._history:
             budget = max(512, self.max_body - 256)
-            limit = min(self._history_batch, _MAX_HISTORY_PER_SYNC, len(self._history))
-            batch = []
-            for item in self._history[:limit]:
-                batch.append(item)
-                payload["history"] = batch
-                if len(json.dumps(payload).encode("utf-8")) > budget:
-                    batch.pop()
-                    break
-            if batch:
-                payload["history"] = batch
-                history_sent = len(batch)
-            else:
-                payload.pop("history", None)
-        return json.dumps(payload), history_sent
+            # The rest of the request is too big this time: keep history for later.
+            if len(json.dumps(payload).encode("utf-8")) + 16 <= budget:
+                limit = min(self._history_batch, _MAX_HISTORY_PER_SYNC, len(self._history))
+                batch = []
+                for item in self._history[:limit]:
+                    batch.append(item)
+                    payload["history"] = batch
+                    if len(json.dumps(payload).encode("utf-8")) > budget:
+                        batch.pop()
+                        break
+                if batch:
+                    payload["history"] = batch
+                    history_sent = len(batch)
+                else:
+                    payload.pop("history", None)
+                    # Without acks the request is as small as it gets, so a reading
+                    # that does not fit now never will: drop it. With acks on board,
+                    # keep it and try again once they are delivered.
+                    if not acks_sent:
+                        self._history.pop(0)
+        return json.dumps(payload), history_sent, acks_sent
 
     def sync(self, reason=None, net=None):
-        """Send buffered state, acks, network info and offline history; dispatch incoming commands."""
+        """
+        Send buffered state, acks, network info and offline history; dispatch incoming commands.
+        After it returns, `history_pending` is True when more saved readings are
+        waiting and it is worth calling sync() again straight away.
+        """
+        self.history_pending = False
         if not self.insecure and not self.ensure_time():
             self.last_error = "Waiting for network time (NTP); certificates cannot be checked without the date."
             return False
@@ -692,13 +739,15 @@ class NexHubIoT:
             else:
                 reason = "interval"
 
-        body_str, history_sent = self._pack_payload(reason, net_override=net)
+        history_known = self.server_supports("history")  # before this reply updates it
+        body_str, history_sent, acks_sent = self._pack_payload(reason, net_override=net)
         headers = {
             "Authorization": "Bearer " + self.token,
             "Content-Type": "application/json",
             "X-NexHub-Client": _client_header(),
         }
         self.retry_after_ms = 0
+        self._last_sync_ms = _ticks_ms()
         try:
             status, body = https_post(self.endpoint, body_str, headers,
                                       ca_pem=self.ca_pem, insecure=self.insecure)
@@ -723,8 +772,12 @@ class NexHubIoT:
                         self.retry_after_ms = err_doc["retry_after_ms"]
             except Exception:
                 pass
-            if status == 413 and history_sent > 0 and self._history_batch > 1:
-                self._history_batch = max(1, self._history_batch // 2)
+            if status == 413 and history_sent > 0:
+                if self._history_batch > 1:
+                    self._history_batch = max(1, self._history_batch // 2)
+                else:
+                    # The server refuses even one saved reading, so it never will take it.
+                    del self._history[:history_sent]
             elif status >= 500 or status < 0:
                 self.record_history()
             return False
@@ -738,11 +791,13 @@ class NexHubIoT:
         self.last_error = ""
         self._boot_sync_done = True
         self._event_pending = False
-        self._ack_sync_pending = False
-        self._pending_acks = []
+        del self._pending_acks[:acks_sent]  # only the ones this request carried
+        self._ack_sync_pending = bool(self._pending_acks)
         self._last_snapshot_s = 0
         if history_sent > 0:
             del self._history[:history_sent]
+        if not self._history:
+            self._history_batch = _MAX_HISTORY_PER_SYNC  # backlog sent: back to full batches
 
         data = parsed.get("data") or {}
         next_ms = data.get("next_sync_ms")
@@ -764,6 +819,10 @@ class NexHubIoT:
 
         if self._history and not self.server_supports("history"):
             self._history = []
+        # Send the next part straight away only when this request carried some (or
+        # did not yet know the server takes history), so a backlog that does not
+        # fit cannot make the board sync every second.
+        self.history_pending = bool(self._history) and (history_sent > 0 or not history_known)
 
         self.desired = data.get("desired") or {}
         self.handle_commands(data.get("commands") or [])
